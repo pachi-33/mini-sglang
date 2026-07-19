@@ -21,11 +21,14 @@ def _paged_attn_kernel(
     BLOCK_K: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     NUM_K_BLOCKS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
     stride_q,
     stride_q_head,
     stride_k_page,
+    stride_k_token,
     stride_k_head,
     stride_v_page,
+    stride_v_token,
     stride_v_head,
     stride_pt,
     stride_out,
@@ -80,13 +83,13 @@ def _paged_attn_kernel(
 
         # Load page indices (use safe address for masked positions)
         safe_offsets = tl.where(k_mask, k_offsets, 0)
-        page_indices = tl.load(PAGE_TABLE + pt_row_start + safe_offsets)
-        # Force masked positions to page 0 to ensure safe K/V addresses
+        page_offsets = safe_offsets // PAGE_SIZE
+        page_indices = tl.load(PAGE_TABLE + pt_row_start + page_offsets)
         safe_page_indices = tl.where(k_mask, page_indices, 0)
 
-        # Load K and V (page_size=1: page_indices are direct token indices)
-        k_base = safe_page_indices * stride_k_page + kv_head_idx * stride_k_head
-        v_base = safe_page_indices * stride_v_page + kv_head_idx * stride_v_head
+        # Compute token addresses: page_base + position_in_page
+        k_base = safe_page_indices * stride_k_page + (safe_offsets % PAGE_SIZE) * stride_k_token + kv_head_idx * stride_k_head
+        v_base = safe_page_indices * stride_v_page + (safe_offsets % PAGE_SIZE) * stride_v_token + kv_head_idx * stride_v_head
 
         k_vec = tl.load(K_CACHE + k_base[:, None] + cols[None, :], mask=k_mask[:, None], other=0.0).to(tl.float32)
         v_vec = tl.load(V_CACHE + v_base[:, None] + cols[None, :], mask=k_mask[:, None], other=0.0).to(tl.float32)
@@ -131,10 +134,9 @@ def paged_attention_forward(
     causal: bool = True,
     q_to_req: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Triton paged attention kernel (page_size=1 only)."""
+    """Triton paged attention kernel."""
     total_q, num_qo_heads, head_dim = q.shape
     _, page_size, num_kv_heads, _ = k_cache.shape
-    assert page_size == 1, "Triton attention only supports page_size=1"
 
     out = torch.empty_like(q)
 
@@ -164,11 +166,14 @@ def paged_attention_forward(
         BLOCK_K=BLOCK_K,
         IS_CAUSAL=causal,
         NUM_K_BLOCKS=NUM_K_BLOCKS,
+        PAGE_SIZE=page_size,
         stride_q=q.stride(0),
         stride_q_head=q.stride(1),
         stride_k_page=k_cache.stride(0),
+        stride_k_token=k_cache.stride(1),
         stride_k_head=k_cache.stride(2),
         stride_v_page=v_cache.stride(0),
+        stride_v_token=v_cache.stride(1),
         stride_v_head=v_cache.stride(2),
         stride_pt=page_table.stride(0),
         stride_out=out.stride(0),
