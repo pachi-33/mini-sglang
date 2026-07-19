@@ -21,28 +21,54 @@ def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> 
     return torch.tensor(data, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
 
 
+def _flashinfer_supported() -> bool:
+    try:
+        cap = torch.cuda.get_device_capability()
+        return cap[0] > 7 or (cap[0] == 7 and cap[1] >= 5)
+    except Exception:
+        return False
+
+
 def sample_impl(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     top_k: torch.Tensor | int | None,
     top_p: torch.Tensor | float | None,
 ) -> torch.Tensor:
-    import flashinfer.sampling as sampling
+    if _flashinfer_supported():
+        import flashinfer.sampling as sampling
 
-    probs = sampling.softmax(logits, temperatures, enable_pdl=is_sm90_supported())
+        probs = sampling.softmax(logits, temperatures, enable_pdl=is_sm90_supported())
+        if top_k is None and top_p is None:
+            return sampling.sampling_from_probs(probs)
+        if top_p is None:
+            assert top_k is not None
+            return sampling.top_k_sampling_from_probs(probs, top_k)
+        if top_k is None:
+            assert top_p is not None
+            return sampling.top_p_sampling_from_probs(probs, top_p)
+        assert top_k is not None and top_p is not None
+        return sampling.top_k_top_p_sampling_from_probs(probs, top_k, top_p)
+
+    from minisgl.kernel.triton.sampling import (
+        softmax,
+        sampling_from_probs,
+        top_k_sampling_from_probs,
+        top_p_sampling_from_probs,
+        top_k_top_p_sampling_from_probs,
+    )
+
+    probs = softmax(logits, temperatures)
     if top_k is None and top_p is None:
-        return sampling.sampling_from_probs(probs)
-
+        return sampling_from_probs(probs)
     if top_p is None:
         assert top_k is not None
-        return sampling.top_k_sampling_from_probs(probs, top_k)
-
+        return top_k_sampling_from_probs(probs, top_k)
     if top_k is None:
         assert top_p is not None
-        return sampling.top_p_sampling_from_probs(probs, top_p)
-
+        return top_p_sampling_from_probs(probs, top_p)
     assert top_k is not None and top_p is not None
-    return sampling.top_k_top_p_sampling_from_probs(probs, top_k, top_p)
+    return top_k_top_p_sampling_from_probs(probs, top_k, top_p)
 
 
 @dataclass
