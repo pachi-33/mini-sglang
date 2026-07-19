@@ -20,7 +20,7 @@ def _paged_attn_kernel(
     kv_group_size: tl.constexpr,
     BLOCK_K: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
-    NUM_K_BLOCKS: tl.constexpr,
+    NUM_K_BLOCKS,
     PAGE_SIZE: tl.constexpr,
     stride_q,
     stride_q_head,
@@ -133,6 +133,7 @@ def paged_attention_forward(
     softmax_scale: float,
     causal: bool = True,
     q_to_req: torch.Tensor | None = None,
+    max_seqlen_k: int | None = None,
 ) -> torch.Tensor:
     """Triton paged attention kernel."""
     total_q, num_qo_heads, head_dim = q.shape
@@ -150,11 +151,12 @@ def paged_attention_forward(
             q_to_req[start:end] = b
 
     grid = (total_q * num_qo_heads,)
-    BLOCK_K = 128
+    BLOCK_K = 64  # Optimized for V100: better L2 cache utilization
     kv_group_size = num_qo_heads // num_kv_heads
-    # Fixed number of K blocks to avoid .item() during CUDA graph capture
-    # 32 blocks * 128 = 4096 max sequence length
-    NUM_K_BLOCKS = 32
+    # Use pre-computed max_seqlen_k to avoid GPU-CPU sync
+    if max_seqlen_k is None:
+        max_seqlen_k = int(cache_seqlens.max().item())
+    NUM_K_BLOCKS = (max_seqlen_k + BLOCK_K - 1) // BLOCK_K
 
     _paged_attn_kernel[grid](
         q, k_cache, v_cache, page_table, cache_seqlens,
@@ -178,6 +180,7 @@ def paged_attention_forward(
         stride_pt=page_table.stride(0),
         stride_out=out.stride(0),
         stride_out_head=out.stride(1),
+        num_warps=2,  # Optimized for V100
     )
 
     return out

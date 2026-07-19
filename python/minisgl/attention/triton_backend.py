@@ -65,23 +65,26 @@ class TritonBackend(BaseAttnBackend):
             softmax_scale=self.scale,
             causal=True,
             q_to_req=metadata.q_to_req,
+            max_seqlen_k=metadata.max_seqlen_k,
         )
 
     def prepare_metadata(self, batch: Batch) -> None:
         reqs = batch.padded_reqs
         padded_size = len(reqs)
-        seqlens_q = [req.extend_len for req in reqs]
-        seqlens_k = [req.device_len for req in reqs]
-        cached_lens = [req.cached_len for req in reqs]
-        max_seqlen_k = max(seqlens_k)
-        max_seqlen_q = max(seqlens_q)
+        device = self.kvcache.device
         CPU_KWARGS = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
 
-        device = self.kvcache.device
-        cache_seqlens = torch.tensor(seqlens_k, **CPU_KWARGS)
-        cache_seqlens = cache_seqlens.to(device, non_blocking=True)
-        cu_seqlens_k = torch.tensor([0] + seqlens_k, **CPU_KWARGS).cumsum_(dim=0)
-        cu_seqlens_k = cu_seqlens_k.to(device, non_blocking=True)
+        # Batch-collect seqlens on CPU first (avoids per-req GPU sync)
+        seqlens_k_cpu = torch.tensor([req.device_len for req in reqs], **CPU_KWARGS)
+        seqlens_q = [req.extend_len for req in reqs]
+        cached_lens = [req.cached_len for req in reqs]
+        max_seqlen_k = int(seqlens_k_cpu.max().item())
+        max_seqlen_q = max(seqlens_q)
+
+        # Transfer to GPU and compute cumulative sums on device
+        cache_seqlens = seqlens_k_cpu.to(device, non_blocking=True)
+        cu_seqlens_k = torch.zeros(padded_size + 1, device=device, dtype=torch.int32)
+        cu_seqlens_k[1:] = cache_seqlens.cumsum(dim=0)
 
         if max_seqlen_q == 1:
             cu_seqlens_q = torch.arange(0, padded_size + 1, device=device, dtype=torch.int32)
@@ -91,19 +94,28 @@ class TritonBackend(BaseAttnBackend):
             cu_seqlens_q = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0)
             cu_seqlens_q = cu_seqlens_q.to(device, non_blocking=True)
 
+        # Build page table on GPU (pre-allocate + copy slices)
         page_table = get_global_ctx().page_table
-        new_page_table = torch.stack(
-            [page_table[req.table_idx, : max_seqlen_k : self.page_size] for req in reqs]
-        )
-        if self.page_size > 1:
-            new_page_table.div_(self.page_size, rounding_mode="floor")
-        # Build q_to_req mapping
-        total_q = cu_seqlens_q[-1].item() if cu_seqlens_q.is_cuda else int(cu_seqlens_q[-1])
-        q_to_req = torch.empty(total_q, device=device, dtype=torch.int32)
-        for b in range(padded_size):
-            start = cu_seqlens_q[b].item()
-            end = cu_seqlens_q[b + 1].item()
-            q_to_req[start:end] = b
+        page_size = self.page_size
+        max_pages = (max_seqlen_k + page_size - 1) // page_size
+        new_page_table = torch.empty(padded_size, max_pages, device=device, dtype=torch.int32)
+        for i, req in enumerate(reqs):
+            new_page_table[i, :max_pages] = page_table[
+                req.table_idx, : max_pages * page_size : page_size
+            ]
+        if page_size > 1:
+            new_page_table.div_(page_size, rounding_mode="floor")
+
+        # Build q_to_req mapping (fast path for decode: all extend_len == 1)
+        if max_seqlen_q == 1:
+            q_to_req = torch.arange(padded_size, device=device, dtype=torch.int32)
+        else:
+            total_q = int(cu_seqlens_q[-1].item())
+            q_to_req = torch.empty(total_q, device=device, dtype=torch.int32)
+            for b in range(padded_size):
+                start = int(cu_seqlens_q[b].item())
+                end = int(cu_seqlens_q[b + 1].item())
+                q_to_req[start:end] = b
 
         batch.attn_metadata = TritonMetadata(
             cu_seqlens_k=cu_seqlens_k,

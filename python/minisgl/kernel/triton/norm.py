@@ -86,33 +86,26 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor
         )
         return out.reshape(orig_shape)
 
-    # In-place mode: write to contiguous buffer, then copy to output
-    result = torch.empty_like(x_contig)
+    # Write directly to output (kernel supports arbitrary strides)
+    out_flat = out.reshape(-1, hidden_size)
     _rmsnorm_kernel[(tokens,)](
-        x_contig, weight, result,
-        stride_x=x_contig.stride(0), stride_out=result.stride(0),
+        x_contig, weight, out_flat,
+        stride_x=x_contig.stride(0), stride_out=out_flat.stride(0),
         hidden_size=hidden_size, eps=eps, BLOCK=BLOCK,
     )
-    # Copy back to original tensor, handling non-contiguous case
-    out.copy_(result.reshape(orig_shape))
     return out
 
 
 def fused_add_rmsnorm(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float) -> None:
-    orig_shape = x.shape
     x_flat = x.reshape(-1, weight.shape[0])
     r_flat = residual.reshape(-1, weight.shape[0])
     tokens, hidden_size = x_flat.shape
     BLOCK = triton.next_power_of_2(hidden_size)
 
-    # Ensure contiguous for kernel
-    x_contig = x_flat.contiguous()
-    r_contig = r_flat.contiguous()
+    # Kernel reads X before writing, so in-place modification is safe.
+    # Pass original tensors directly with their strides to avoid copies.
     _fused_add_rmsnorm_kernel[(tokens,)](
-        x_contig, r_contig, weight,
-        stride_x=x_contig.stride(0), stride_res=r_contig.stride(0),
+        x_flat, r_flat, weight,
+        stride_x=x_flat.stride(0), stride_res=r_flat.stride(0),
         hidden_size=hidden_size, eps=eps, BLOCK=BLOCK,
     )
-    # Copy results back to original (possibly non-contiguous) tensors
-    x.copy_(x_contig.reshape(orig_shape))
-    residual.copy_(r_contig.reshape(orig_shape))

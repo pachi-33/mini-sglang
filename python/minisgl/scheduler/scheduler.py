@@ -234,10 +234,15 @@ class Scheduler(SchedulerIOMixin):
 
 
 def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
-    needed_size = sum(r.extend_len for r in batch.padded_reqs)
+    reqs = batch.padded_reqs
+    # Fast path for decode: each req has extend_len == 1
+    if all(r.extend_len == 1 for r in reqs):
+        pos = torch.tensor([r.cached_len for r in reqs], dtype=torch.int32, pin_memory=True)
+        return pos.to(device, non_blocking=True)
+    needed_size = sum(r.extend_len for r in reqs)
     indices_host = torch.empty(needed_size, dtype=torch.int32, pin_memory=True)
     offset = 0
-    for req in batch.padded_reqs:
+    for req in reqs:
         length = req.extend_len
         torch.arange(
             req.cached_len,
@@ -250,13 +255,19 @@ def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
 
 
 def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
+    reqs = batch.padded_reqs
+    positions = batch.positions.to(torch.int64)
+    # Fast path for decode: each req has extend_len == 1
+    if all(r.extend_len == 1 for r in reqs):
+        mapping = torch.tensor([r.table_idx for r in reqs], dtype=torch.int64, pin_memory=True)
+        return mapping.to(device, non_blocking=True), positions
     mapping_host = torch.empty(len(batch.positions), dtype=torch.int64, pin_memory=True)
     offset = 0
-    for req in batch.padded_reqs:
+    for req in reqs:
         length = req.extend_len
         mapping_host[offset : offset + length].fill_(req.table_idx)
         offset += length
-    return mapping_host.to(device, non_blocking=True), batch.positions.to(torch.int64)
+    return mapping_host.to(device, non_blocking=True), positions
 
 
 def _make_write_tuple(batch: Batch, device: torch.device) -> Indice2D:

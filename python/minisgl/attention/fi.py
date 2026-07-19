@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, Dict, List, Literal
+from typing import TYPE_CHECKING, Dict, List
 
 import torch
 from minisgl.core import Batch, get_global_ctx
@@ -54,7 +54,7 @@ class FIMetadata(BaseAttnMetadata):
     num_qo_heads:       int
     num_kv_heads:       int
     head_dim:           int
-    page_size:          Literal[1] # currently only support page_size=1
+    page_size:          int
     pos_encoding_mode:  str
     seq_lens_cpu:       torch.Tensor  # on cpu
     dtype:              torch.dtype
@@ -63,7 +63,6 @@ class FIMetadata(BaseAttnMetadata):
     # fmt: on
 
     def __post_init__(self) -> None:
-        assert self.page_size == 1, "Currently only page_size=1 is supported."
         assert (
             self.cu_seqlens_k_cpu.is_cpu
             and self.cu_seqlens_q_cpu.is_cpu
@@ -85,7 +84,9 @@ class FlashInferBackend(BaseAttnBackend):
         )
 
         self.config = config
-        self.kvcache = get_global_ctx().kv_cache
+        ctx = get_global_ctx()
+        self.kvcache = ctx.kv_cache
+        self.page_size = ctx.page_size
         self.device = self.kvcache.device
         self.float_workspace_buffer = torch.empty(
             128 * 1024 * 1024, dtype=torch.uint8, device=self.device
@@ -176,16 +177,16 @@ class FlashInferBackend(BaseAttnBackend):
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
     ) -> torch.Tensor:
-        def _flatten_cache(cache: torch.Tensor) -> torch.Tensor:  # treat page = 1
-            return cache.view(-1, 1, cache.shape[2], cache.shape[3])
-
         metadata = batch.attn_metadata
         assert isinstance(metadata, FIMetadata)
         self._initialize_metadata_once(metadata)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
-        kv_cache = (self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id))
-        kv_cache = (_flatten_cache(kv_cache[0]), _flatten_cache(kv_cache[1]))
-        return metadata.wrapper.run(q=q, paged_kv_cache=kv_cache)
+        k_cache = self.kvcache.k_cache(layer_id)
+        v_cache = self.kvcache.v_cache(layer_id)
+        if metadata.page_size == 1:
+            k_cache = k_cache.view(-1, 1, k_cache.shape[2], k_cache.shape[3])
+            v_cache = v_cache.view(-1, 1, v_cache.shape[2], v_cache.shape[3])
+        return metadata.wrapper.run(q=q, paged_kv_cache=(k_cache, v_cache))
 
     def prepare_metadata(self, batch: Batch) -> None:
         reqs = batch.padded_reqs
@@ -208,16 +209,33 @@ class FlashInferBackend(BaseAttnBackend):
             cu_seqlens_q_cpu = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0)
 
         page_table = get_global_ctx().page_table
+        page_size = self.page_size
+        if page_size == 1:
+            indices = torch.cat([page_table[req.table_idx, : req.device_len] for req in reqs])
+            last_page_len_cpu = self._get_ones_cpu(padded_size)
+        else:
+            # page_table stores raw token locations; subsample to get page indices
+            page_indices_list = []
+            last_page_lens = []
+            for req in reqs:
+                max_pages = (req.device_len + page_size - 1) // page_size
+                raw_pages = page_table[req.table_idx, : max_pages * page_size : page_size]
+                page_indices_list.append(raw_pages // page_size)
+                remainder = req.device_len % page_size
+                last_page_lens.append(remainder if remainder != 0 else page_size)
+            indices = torch.cat(page_indices_list)
+            last_page_len_cpu = torch.tensor(last_page_lens, **CPU_KWARGS)
+
         batch.attn_metadata = FIMetadata(
             cu_seqlens_q_cpu=cu_seqlens_q_cpu,
             cu_seqlens_k_cpu=cu_seqlens_k_cpu,
             cu_seqlens_q_gpu=cu_seqlens_q_cpu.to(device, non_blocking=True),
-            indices=torch.cat([page_table[req.table_idx, : req.device_len] for req in reqs]),
-            last_page_len_cpu=self._get_ones_cpu(padded_size),
+            indices=indices,
+            last_page_len_cpu=last_page_len_cpu,
             num_qo_heads=self.qo_head_local,
             num_kv_heads=self.kv_head_local,
             head_dim=self.config.head_dim,
-            page_size=1,
+            page_size=page_size,
             pos_encoding_mode="NONE",
             seq_lens_cpu=seq_len_cpu,
             dtype=self.kvcache.dtype,
