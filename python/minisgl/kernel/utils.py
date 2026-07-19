@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 
 KERNEL_PATH = pathlib.Path(__file__).parent / "csrc"
 DEFAULT_INCLUDE = [str(KERNEL_PATH / "include")]
+COMPAT_PATH = str(KERNEL_PATH / "compat")
 DEFAULT_CFLAGS = ["-std=c++20", "-O3"]
 DEFAULT_CUDA_CFLAGS = ["-std=c++20", "-O3", "--expt-relaxed-constexpr"]
 DEFAULT_LDFLAGS = []
@@ -79,7 +80,7 @@ def load_aot(
         extra_cflags=DEFAULT_CFLAGS + extra_cflags,
         extra_cuda_cflags=DEFAULT_CUDA_CFLAGS + extra_cuda_cflags,
         extra_ldflags=DEFAULT_LDFLAGS + extra_ldflags,
-        extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
+        extra_include_paths=[COMPAT_PATH] + DEFAULT_INCLUDE + extra_include_paths,
         build_directory=build_directory,
     )
 
@@ -124,6 +125,6 @@ def load_jit(
         extra_cflags=DEFAULT_CFLAGS + extra_cflags,
         extra_cuda_cflags=DEFAULT_CUDA_CFLAGS + extra_cuda_cflags,
         extra_ldflags=DEFAULT_LDFLAGS + extra_ldflags,
-        extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
+        extra_include_paths=[COMPAT_PATH] + DEFAULT_INCLUDE + extra_include_paths,
         build_directory=build_directory,
     )
