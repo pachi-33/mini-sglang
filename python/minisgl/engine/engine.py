@@ -220,13 +220,25 @@ def _adjust_config(config: EngineConfig):
         object.__setattr__(config, attr, value)
 
     if config.attention_backend == "auto":
-        backend = "trtllm" if is_sm100_supported() else ("fa,fi" if is_sm90_supported() else "fi")
+        cap = torch.cuda.get_device_capability()
+        if is_sm100_supported():
+            backend = "trtllm"
+        elif is_sm90_supported():
+            backend = "fa,fi"
+        elif cap[0] >= 7 and cap[1] >= 5:
+            backend = "fi"
+        else:
+            # SM70 (V100) or older: use Triton backend
+            backend = "triton"
         override("attention_backend", backend)
         logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
 
     if "trtllm" in config.attention_backend and config.page_size not in [16, 32, 64]:
         override("page_size", 64)
-        logger.warning_rank0("Page size is overridden to 64 for TRTLLM backend")
+
+    # Triton backend does not support CUDA graphs (masked loads cause issues on V100)
+    if config.attention_backend == "triton":
+        override("cuda_graph_max_bs", 0)
 
     if config.model_config.is_moe and config.moe_backend == "auto":
         override("moe_backend", "fused")

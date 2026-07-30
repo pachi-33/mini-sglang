@@ -32,7 +32,14 @@ class RotaryEmbedding(StateLessOP):
         self._cos_sin_cache = torch.cat((cos, sin), dim=-1)
         assert self.head_size in [64, 128, 256, 512]
 
-        from flashinfer import apply_rope_with_cos_sin_cache_inplace
+        try:
+            cap = torch.cuda.get_device_capability()
+            if cap[0] > 7 or (cap[0] == 7 and cap[1] >= 5):
+                from flashinfer import apply_rope_with_cos_sin_cache_inplace
+            else:
+                raise ImportError("SM70 fallback")
+        except (ImportError, RuntimeError):
+            from minisgl.kernel.triton.rotary import apply_rope_with_cos_sin_cache_inplace
 
         self.apply_rope_with_cos_sin_cache_inplace = apply_rope_with_cos_sin_cache_inplace
 

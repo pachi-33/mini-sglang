@@ -62,7 +62,7 @@ class EnvClassSingleton:
     SHELL_MAX_TOKENS = EnvInt(2048)
     SHELL_TOP_K = EnvInt(-1)
     SHELL_TOP_P = EnvFloat(1.0)
-    SHELL_TEMPERATURE = EnvFloat(0.6)
+    SHELL_TEMPERATURE = EnvFloat(0.0)
 
     # backend runtime
     FLASHINFER_USE_TENSOR_CORES = EnvOption()

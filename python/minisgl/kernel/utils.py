@@ -1,10 +1,33 @@
 from __future__ import annotations
 
+import os
 import pathlib
 from typing import TYPE_CHECKING, List, NamedTuple, Tuple, TypeAlias, Union
 
 if TYPE_CHECKING:
     from tvm_ffi import Module
+
+
+def _ensure_tvm_cuda_arch():
+    """Set TVM_FFI_CUDA_ARCH_LIST from torch if not already set.
+
+    tvm_ffi detects GPU arch via nvidia-smi, which ignores CUDA_VISIBLE_DEVICES
+    and always returns all GPUs. This function uses torch.cuda (which respects
+    CUDA_VISIBLE_DEVICES) to set the correct target arch.
+    """
+    if "TVM_FFI_CUDA_ARCH_LIST" in os.environ:
+        return
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            os.environ["TVM_FFI_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+    except Exception:
+        pass
+
+
+_ensure_tvm_cuda_arch()
 
 KERNEL_PATH = pathlib.Path(__file__).parent / "csrc"
 DEFAULT_INCLUDE = [str(KERNEL_PATH / "include")]
