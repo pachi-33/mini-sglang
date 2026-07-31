@@ -7,9 +7,11 @@ import torch
 from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
+from minisgl.distributed.pp import broadcast_next_tokens, validate_pp_info
 from minisgl.kvcache import create_kvcache_pool
 from minisgl.layers import set_rope_device
 from minisgl.models import create_model, load_weight
+from minisgl.models.pp import PPModelWrapper, make_pp_key_filter, merge_pp_state_dict
 from minisgl.moe import create_moe_backend
 from minisgl.utils import div_even, init_logger, is_sm90_supported, is_sm100_supported, torch_dtype
 
@@ -32,7 +34,9 @@ class Engine:
         set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
         _adjust_config(config)
 
-        self.device = torch.device(f"cuda:{config.tp_info.rank}")
+        self.pp_info = config.pp_info
+        gpu_id = config.pp_info.gpu if config.pp_info is not None else config.tp_info.rank
+        self.device = torch.device(f"cuda:{gpu_id}")
         torch.cuda.set_device(self.device)
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
@@ -49,7 +53,12 @@ class Engine:
         set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
-        self.model.load_state_dict(self._load_weight_state_dict(config))
+        self.base_model = self.model
+        if config.pp_info is not None:
+            self.model = PPModelWrapper(
+                self.model, config.pp_info, device=self.device, dtype=self.dtype
+            )
+        self.base_model.load_state_dict(self._load_weight_state_dict(config))
 
         # ======================= KV cache initialization ========================
         self.num_pages = self._determine_num_pages(init_free_memory, config)
@@ -60,6 +69,11 @@ class Engine:
             page_size=config.page_size,
             device=self.device,
             dtype=self.dtype,
+            **(
+                {"num_layers": config.pp_info.num_local_layers, "layer_offset": config.pp_info.layer_start}
+                if config.pp_info is not None
+                else {}
+            ),
         )
 
         # ======================= Page table initialization ========================
@@ -110,6 +124,17 @@ class Engine:
         )
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
+        if config.pp_info is not None:
+            torch.distributed.init_process_group(
+                backend="gloo",
+                rank=config.pp_info.rank,
+                world_size=config.pp_info.size,
+                timeout=timedelta(seconds=config.distributed_timeout),
+                init_method=config.distributed_addr,
+            )
+            tp_cpu_group = torch.distributed.group.WORLD
+            assert tp_cpu_group is not None
+            return tp_cpu_group
         if config.tp_info.size == 1 or config.use_pynccl:
             torch.distributed.init_process_group(
                 backend="gloo",
@@ -137,6 +162,19 @@ class Engine:
         return tp_cpu_group
 
     def _load_weight_state_dict(self, config: EngineConfig) -> Dict[str, torch.Tensor]:
+        if config.pp_info is not None:
+            filter_fn = make_pp_key_filter(config.pp_info, config.model_config.tie_word_embeddings)
+            if config.use_dummy_weight:
+                local_weights = {
+                    k: torch.randn_like(v, device=self.device)
+                    for k, v in self.base_model.state_dict().items()
+                    if filter_fn(k)
+                }
+            else:
+                local_weights = dict(
+                    load_weight(config.model_path, self.device, filter_fn=filter_fn)
+                )
+            return merge_pp_state_dict(self.base_model.state_dict(), local_weights, self.dtype)
         if config.use_dummy_weight:
             return {
                 k: torch.randn_like(v, device=self.device)
@@ -147,19 +185,30 @@ class Engine:
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
         new_free_memory = self._sync_get_memory()[1]
+        num_layers = (
+            config.pp_info.num_local_layers
+            if config.pp_info is not None
+            else config.model_config.num_layers
+        )
         cache_per_page = (
             2  # key + value
             * config.model_config.head_dim
             * div_even(config.model_config.num_kv_heads, config.tp_info.size, allow_replicate=True)
             * config.page_size
             * self.dtype.itemsize
-            * config.model_config.num_layers
+            * num_layers
         )
         num_pages = config.num_page_override
         if num_pages is None:
             model_memory = old_free_memory - new_free_memory
             available_memory = int(config.memory_ratio * old_free_memory) - model_memory
             num_pages = available_memory // cache_per_page
+        if config.pp_info is not None:
+            pages_tensor = torch.tensor([num_pages], dtype=torch.int64, device="cpu")
+            torch.distributed.all_reduce(
+                pages_tensor, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group
+            )
+            num_pages = int(pages_tensor.item())
 
         assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-pages"
         num_tokens = num_pages * config.page_size
@@ -179,12 +228,13 @@ class Engine:
         )
         min_free_memory = int(free_mem_tensor[0].item())
         max_free_memory = -int(free_mem_tensor[1].item())
-        if max_free_memory - min_free_memory > 2 * 1024 * 1024 * 1024:
-            logger.error(
-                f"Memory across TP ranks are imbalanced:"
-                f" min {mem_GB(min_free_memory)}, max {mem_GB(max_free_memory)}"
-            )
-            raise RuntimeError("Memory across TP ranks are imbalanced")
+        if self.pp_info is None:
+            if max_free_memory - min_free_memory > 2 * 1024 * 1024 * 1024:
+                logger.error(
+                    f"Memory across TP ranks are imbalanced:"
+                    f" min {mem_GB(min_free_memory)}, max {mem_GB(max_free_memory)}"
+                )
+                raise RuntimeError("Memory across TP ranks are imbalanced")
 
         return min_free_memory, max_free_memory
 
@@ -231,6 +281,10 @@ def _adjust_config(config: EngineConfig):
     # Triton backend does not support CUDA graphs (masked loads cause issues on V100)
     if config.attention_backend == "triton":
         override("cuda_graph_max_bs", 0)
+
+    if config.pp_info is not None:
+        override("cuda_graph_max_bs", 0)  # graph capture 不能横跨通信
+        validate_pp_info(config.pp_info, config.model_config.num_layers)
 
     if config.model_config.is_moe and config.moe_backend == "auto":
         override("moe_backend", "fused")

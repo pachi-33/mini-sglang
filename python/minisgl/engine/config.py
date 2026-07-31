@@ -9,6 +9,7 @@ from minisgl.distributed import DistributedInfo
 from minisgl.utils import cached_load_hf_config
 
 if TYPE_CHECKING:
+    from minisgl.distributed.pp import PPInfo
     from minisgl.models import ModelConfig
 
 
@@ -29,6 +30,7 @@ class EngineConfig:
     use_pynccl: bool = True
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
+    pp_info: "PPInfo | None" = None  # 新增：PP 模式时非 None
 
     @cached_property
     def hf_config(self):
@@ -52,4 +54,6 @@ class EngineConfig:
 
     @property
     def distributed_addr(self) -> str:
+        if self.pp_info is not None:
+            return self.pp_info.distributed_addr
         return "tcp://127.0.0.1:2333"
