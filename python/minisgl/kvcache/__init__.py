@@ -30,6 +30,8 @@ def create_kvcache_pool(
     page_size: int,
     dtype: torch.dtype,
     device: torch.device,
+    num_layers: int | None = None,
+    layer_offset: int = 0,
 ) -> BaseKVCachePool:
     from .mha_pool import MHAKVCache  # TODO: support other variants (e.g. MLA)
 
@@ -37,10 +39,11 @@ def create_kvcache_pool(
         num_kv_heads=model_config.num_kv_heads,
         num_pages=num_pages,
         page_size=page_size,
-        num_layers=model_config.num_layers,
+        num_layers=num_layers if num_layers is not None else model_config.num_layers,
         head_dim=model_config.head_dim,
         device=device,
         dtype=dtype,
+        layer_offset=layer_offset,
     )
 
 

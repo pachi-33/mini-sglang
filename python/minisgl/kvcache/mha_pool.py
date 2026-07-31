@@ -22,6 +22,7 @@ class MHAKVCache(BaseKVCachePool):
         page_size: int,
         dtype: torch.dtype,
         device: torch.device,
+        layer_offset: int = 0,
     ) -> None:
         tp_info = get_tp_info()
         local_kv_heads = div_even(num_kv_heads, tp_info.size, allow_replicate=True)
@@ -31,16 +32,17 @@ class MHAKVCache(BaseKVCachePool):
             dtype=dtype,
         )
         self._num_layers = num_layers
+        self._layer_offset = layer_offset
         self._k_buffer = self._kv_buffer[0]
         self._v_buffer = self._kv_buffer[1]
         self._device = device
         self._storage_shape = (num_pages * page_size, local_kv_heads, head_dim)
 
     def k_cache(self, index: int) -> torch.Tensor:
-        return self._k_buffer[index]
+        return self._k_buffer[index - self._layer_offset]
 
     def v_cache(self, index: int) -> torch.Tensor:
-        return self._v_buffer[index]
+        return self._v_buffer[index - self._layer_offset]
 
     def store_kv(
         self, k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, layer_id: int
@@ -48,8 +50,8 @@ class MHAKVCache(BaseKVCachePool):
         from minisgl.kernel import store_cache
 
         store_cache(
-            k_cache=self._k_buffer[layer_id].view(self._storage_shape),
-            v_cache=self._v_buffer[layer_id].view(self._storage_shape),
+            k_cache=self._k_buffer[layer_id - self._layer_offset].view(self._storage_shape),
+            v_cache=self._v_buffer[layer_id - self._layer_offset].view(self._storage_shape),
             indices=out_loc,
             k=k,
             v=v,
