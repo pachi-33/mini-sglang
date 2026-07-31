@@ -98,7 +98,7 @@ class LLM(Scheduler):
             for proc in self.pp_children:
                 proc.join()
                 if proc.exitcode != 0:
-                    logger.error(f"PP stage process exited with code {proc.exitcode}")
+                    raise RuntimeError(f"PP stage process exited with code {proc.exitcode}")
         results: List[Dict[str, str | List[int]]] = []
         for i in range(len(prompts)):
             status = self.status_map[i]
