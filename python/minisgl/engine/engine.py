@@ -241,7 +241,9 @@ class Engine:
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
-            if self.graph_runner.can_use_cuda_graph(batch):
+            if self.pp_info is not None:
+                logits = self.model.forward()  # wrapper：首级/中间 send，末级返回 logits
+            elif self.graph_runner.can_use_cuda_graph(batch):
                 logits = self.graph_runner.replay(batch)
             else:
                 logits = self.model.forward()
@@ -249,10 +251,20 @@ class Engine:
         for req in batch.reqs:
             req.complete_one()
 
-        next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
-        next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
-        copy_done_event = torch.cuda.Event()
-        copy_done_event.record(self.stream)
+        if self.pp_info is not None and not self.pp_info.is_last:
+            # 非末级：参与 next_tokens 广播（阻塞收），拿到本批采样 token
+            next_tokens_cpu = broadcast_next_tokens(None, src=self.pp_info.size - 1)
+            next_tokens_gpu = next_tokens_cpu.to(self.device, non_blocking=True)
+            copy_done_event = torch.cuda.Event()
+            copy_done_event.record(self.stream)
+        else:
+            next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
+            next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
+            copy_done_event = torch.cuda.Event()
+            copy_done_event.record(self.stream)
+            if self.pp_info is not None:  # 末级：广播给所有 stage
+                copy_done_event.synchronize()  # 异步 H2D 完成后再 pickle
+                broadcast_next_tokens(next_tokens_cpu, src=self.pp_info.size - 1)
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
 
     def shutdown(self) -> None:
