@@ -16,6 +16,7 @@ class DistributedInfo:  # should not export from here
 
 
 _TP_INFO: DistributedInfo | None = None
+_PP_INFO: DistributedInfo | None = None
 
 
 def set_tp_info(rank: int, size: int) -> None:
@@ -35,4 +36,20 @@ def try_get_tp_info() -> DistributedInfo | None:
     return _TP_INFO
 
 
-__all__ = ["DistributedInfo", "set_tp_info", "get_tp_info", "try_get_tp_info"]
+def set_pp_info(rank: int, size: int) -> None:
+    global _PP_INFO
+    _PP_INFO = DistributedInfo(rank, size)
+
+
+def try_get_pp_info() -> DistributedInfo | None:
+    return _PP_INFO
+
+
+__all__ = [
+    "DistributedInfo",
+    "set_tp_info",
+    "get_tp_info",
+    "try_get_tp_info",
+    "set_pp_info",
+    "try_get_pp_info",
+]

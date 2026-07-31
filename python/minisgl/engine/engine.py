@@ -6,7 +6,12 @@ from typing import Any, Dict, NamedTuple, Tuple
 import torch
 from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
-from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
+from minisgl.distributed import (
+    destroy_distributed,
+    enable_pynccl_distributed,
+    set_pp_info,
+    set_tp_info,
+)
 from minisgl.distributed.pp import broadcast_next_tokens, validate_pp_info
 from minisgl.kvcache import create_kvcache_pool
 from minisgl.layers import set_rope_device
@@ -35,6 +40,8 @@ class Engine:
         _adjust_config(config)
 
         self.pp_info = config.pp_info
+        if config.pp_info is not None:
+            set_pp_info(config.pp_info.rank, config.pp_info.size)
         gpu_id = config.pp_info.gpu if config.pp_info is not None else config.tp_info.rank
         self.device = torch.device(f"cuda:{gpu_id}")
         torch.cuda.set_device(self.device)

@@ -64,14 +64,18 @@ def init_logger(
         BOLD = "\033[1m"
 
         def format(self, record):
-            from minisgl.distributed import try_get_tp_info
+            from minisgl.distributed import try_get_pp_info, try_get_tp_info
 
             # Format timestamp like SGLang: [YYYY-MM-DD|HH:MM:SS|pid=1234]
             timestamp = self.formatTime(record, "[%Y-%m-%d|%H:%M:%S{suffix}]")
             nonlocal tp_info
             tp_info = tp_info or try_get_tp_info()
             if tp_info is not None and use_tp_rank is not False:
-                real_suffix = f"{suffix}|core|rank={tp_info.rank}"
+                label = f"rank={tp_info.rank}"
+                pp_info = try_get_pp_info()
+                if pp_info is not None:
+                    label += f",pp={pp_info.rank}"
+                real_suffix = f"{suffix}|core|{label}"
             else:
                 real_suffix = suffix
             timestamp = timestamp.format(suffix=real_suffix)
