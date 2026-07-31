@@ -12,6 +12,10 @@ if TYPE_CHECKING:
     from minisgl.moe import BaseMoeBackend
 
 
+class RequestAllFinished(Exception):
+    pass
+
+
 @dataclass
 class SamplingParams:
     temperature: float = 0.0

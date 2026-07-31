@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
 import torch
-from minisgl.core import SamplingParams
+from minisgl.core import SamplingParams, RequestAllFinished
 from minisgl.distributed import DistributedInfo
 from minisgl.message import (
     BaseBackendMsg,
@@ -12,10 +12,9 @@ from minisgl.message import (
     UserMsg,
 )
 from minisgl.scheduler import Scheduler, SchedulerConfig
+from minisgl.utils import init_logger
 
-
-class RequestAllFinished(Exception):
-    pass
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -26,14 +25,19 @@ class RequestStatus:
 
 
 class LLM(Scheduler):
-    def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, **kwargs):
+    def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, pp_config=None, **kwargs):
+        from minisgl.distributed.pp import build_pp_info
+
+        pp_info = build_pp_info(pp_config, 0) if pp_config is not None else None
         config = SchedulerConfig(
             model_path=model_path,
             tp_info=DistributedInfo(0, 1),
             dtype=dtype,
             offline_mode=True,
+            pp_info=pp_info,
             **kwargs,
         )
+        self.pp_children = _spawn_pp_stages(config, pp_config) if pp_config is not None else []
         super().__init__(config)
         self.pending_requests: List[Tuple[List[int] | str, SamplingParams]] = []
         self.status_map: Dict[int, RequestStatus] = {}
@@ -90,9 +94,31 @@ class LLM(Scheduler):
             self.run_forever()
         except RequestAllFinished:
             pass
+        if self.pp_children:
+            for proc in self.pp_children:
+                proc.join()
+                if proc.exitcode != 0:
+                    logger.error(f"PP stage process exited with code {proc.exitcode}")
         results: List[Dict[str, str | List[int]]] = []
         for i in range(len(prompts)):
             status = self.status_map[i]
             output_text = self.tokenizer.decode(status.output_ids)
             results.append({"text": output_text, "token_ids": status.output_ids})
         return results
+
+
+def _spawn_pp_stages(config: SchedulerConfig, pp_config):
+    import dataclasses
+    import multiprocessing
+
+    from minisgl.distributed.pp import build_pp_info
+    from minisgl.scheduler.pp import pp_stage_main
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = []
+    for rank in range(1, len(pp_config.stages)):
+        child_config = dataclasses.replace(config, pp_info=build_pp_info(pp_config, rank))
+        proc = ctx.Process(target=pp_stage_main, args=(child_config,), daemon=False)
+        proc.start()
+        procs.append(proc)
+    return procs

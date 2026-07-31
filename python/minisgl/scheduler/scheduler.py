@@ -3,7 +3,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
 
 import torch
-from minisgl.core import Batch, Req
+from minisgl.core import Batch, Req, RequestAllFinished
+from minisgl.distributed.pp import broadcast_msgs
 from minisgl.env import ENV
 from minisgl.message import (
     AbortBackendMsg,
@@ -75,6 +76,28 @@ class Scheduler(SchedulerIOMixin):
         # Initialize the I/O mixin
         super().__init__(config, self.engine.tp_cpu_group)
 
+        if self.engine.pp_info is not None:
+            if self.engine.pp_info.is_first:
+                self.receive_msg = self.pp_rank0_receive_msg
+            else:
+                self.receive_msg = self.pp_rankN_receive_msg
+                self.send_result = self.pp_rankN_send_result  # 非首级不累积结果
+
+    def pp_rank0_receive_msg(self, blocking: bool = False) -> List[BaseBackendMsg]:
+        try:
+            msgs = self.offline_receive_msg(blocking=blocking)
+        except RequestAllFinished:
+            broadcast_msgs([ExitMsg()])  # 通知所有子 stage 退出，再继续抛异常
+            raise
+        broadcast_msgs(msgs)  # 每轮都广播（空列表也广播）＝消息同步 + 全流水线屏障
+        return msgs
+
+    def pp_rankN_receive_msg(self, blocking: bool = False) -> List[BaseBackendMsg]:
+        return broadcast_msgs(None)
+
+    def pp_rankN_send_result(self, reply: List[DetokenizeMsg]) -> None:
+        pass  # 只有 rank0（LLM）累积 detokenize 结果
+
     def run_when_idle(self) -> None:
         """Called when the scheduler is idle to perform background tasks."""
         logger.info_rank0("Scheduler is idle, waiting for new reqs...")
@@ -119,7 +142,7 @@ class Scheduler(SchedulerIOMixin):
 
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
-        if ENV.DISABLE_OVERLAP_SCHEDULING:
+        if ENV.DISABLE_OVERLAP_SCHEDULING or self.engine.pp_info is not None:
             with self.engine_stream_ctx:
                 self.engine.stream.wait_stream(self.stream)
                 while True:
