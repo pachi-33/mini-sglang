@@ -1,3 +1,0 @@
-启动 shell对话模式
-CUDA_VISIBLE_DEVICES=0 python -m minisgl --model "Qwen/Qwen3-0.6B" --shell --attention-backend triton
-CUDA_VISIBLE_DEVICES=1 python -m minisgl --model "Qwen/Qwen3-0.6B" --shell --attention-backend triton
