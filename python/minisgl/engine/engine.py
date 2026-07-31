@@ -233,24 +233,29 @@ class Engine:
         return num_pages
 
     def _sync_get_memory(self) -> Tuple[int, int]:
-        """Get the min and max free memory across TP ranks."""
+        """Get the min and max free memory across TP ranks.
+
+        In PP each stage reports ITS OWN free memory (cross-stage min/max would
+        be misleading on heterogeneous GPUs), and the imbalance check is skipped.
+        """
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(self.device)
         free_memory = get_free_memory(self.device)
+        if self.pp_info is not None:
+            return free_memory, free_memory
         free_mem_tensor = torch.tensor([free_memory, -free_memory], device="cpu", dtype=torch.int64)
         torch.distributed.all_reduce(
             free_mem_tensor, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group
         )
         min_free_memory = int(free_mem_tensor[0].item())
         max_free_memory = -int(free_mem_tensor[1].item())
-        if self.pp_info is None:
-            if max_free_memory - min_free_memory > 2 * 1024 * 1024 * 1024:
-                logger.error(
-                    f"Memory across TP ranks are imbalanced:"
-                    f" min {mem_GB(min_free_memory)}, max {mem_GB(max_free_memory)}"
-                )
-                raise RuntimeError("Memory across TP ranks are imbalanced")
+        if max_free_memory - min_free_memory > 2 * 1024 * 1024 * 1024:
+            logger.error(
+                f"Memory across TP ranks are imbalanced:"
+                f" min {mem_GB(min_free_memory)}, max {mem_GB(max_free_memory)}"
+            )
+            raise RuntimeError("Memory across TP ranks are imbalanced")
 
         return min_free_memory, max_free_memory
 

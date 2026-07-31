@@ -71,11 +71,11 @@ def init_logger(
             nonlocal tp_info
             tp_info = tp_info or try_get_tp_info()
             if tp_info is not None and use_tp_rank is not False:
-                label = f"rank={tp_info.rank}"
                 pp_info = try_get_pp_info()
-                if pp_info is not None:
-                    label += f",pp={pp_info.rank}"
-                real_suffix = f"{suffix}|core|{label}"
+                # PP: label with the pipeline stage rank (pure PP has no TP, so
+                # tp rank would always be 0); otherwise label with the TP rank.
+                label_rank = pp_info.rank if pp_info is not None else tp_info.rank
+                real_suffix = f"{suffix}|core|rank={label_rank}"
             else:
                 real_suffix = suffix
             timestamp = timestamp.format(suffix=real_suffix)
