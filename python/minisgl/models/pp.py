@@ -43,3 +43,49 @@ def merge_pp_state_dict(
         assert result[key].shape == tensor.shape, f"PP shape mismatch for {key}: {result[key].shape} vs {tensor.shape}"
         result[key] = tensor.to(dtype)
     return result
+
+from minisgl.models.base import BaseLLMModel
+
+
+class PPModelWrapper(BaseLLMModel):
+    """stage 感知包装：只跑本地层切片；首级 embed、末级 norm+lm_head。
+    权重直接加载到 base_model（本 wrapper 不透传 load/state_dict 前缀）。"""
+
+    def __init__(self, base_model: BaseLLMModel, pp_info: PPInfo, device: torch.device, dtype: torch.dtype):
+        self.base_model = base_model
+        self.pp_info = pp_info
+        self.device = device
+        self.dtype = dtype
+        self._local_layers = base_model.model.layers.op_list[
+            pp_info.layer_start : pp_info.layer_end
+        ]
+
+    def state_dict(self, *, prefix: str = "", result: Dict[str, torch.Tensor] | None = None):
+        result = result if result is not None else {}
+        self.base_model.state_dict(prefix=prefix, result=result)
+        return result
+
+    def load_state_dict(self, state_dict, *, prefix: str = "", _internal: bool = False):
+        self.base_model.load_state_dict(state_dict, prefix=prefix, _internal=_internal)
+
+    def forward(self) -> torch.Tensor | None:
+        from minisgl.core import get_global_ctx
+        from minisgl.distributed.pp import recv_hidden, send_hidden
+
+        pp, base = self.pp_info, self.base_model
+        if pp.is_first:
+            x = base.model.embed_tokens.forward(get_global_ctx().batch.input_ids)
+            residual: torch.Tensor | None = None
+            for layer in self._local_layers:
+                x, residual = layer.forward(x, residual)
+            send_hidden(x, residual, dst=pp.next_rank)
+            return None
+
+        x, residual = recv_hidden(src=pp.prev_rank, device=self.device, dtype=self.dtype)
+        for layer in self._local_layers:
+            x, residual = layer.forward(x, residual)
+        if pp.is_last:
+            x = base.model.norm.forward(x, residual)[0]
+            return base.lm_head.forward(x)
+        send_hidden(x, residual, dst=pp.next_rank)
+        return None
