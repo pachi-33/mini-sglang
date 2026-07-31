@@ -184,7 +184,16 @@ class Engine:
             return {k: v.to(self.dtype) for k, v in load_weight(config.model_path, self.device)}
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
-        new_free_memory = self._sync_get_memory()[1]
+        if config.pp_info is not None:
+            # PP: size each stage's KV cache from ITS OWN GPU's free memory so a
+            # smaller stage doesn't OOM; the MIN all_reduce below then makes every
+            # stage agree on the smallest page count.
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
+            new_free_memory = get_free_memory(self.device)
+            old_free_memory = new_free_memory
+        else:
+            new_free_memory = self._sync_get_memory()[1]
         num_layers = (
             config.pp_info.num_local_layers
             if config.pp_info is not None
