@@ -86,26 +86,56 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor
         )
         return out.reshape(orig_shape)
 
-    # Write directly to output (kernel supports arbitrary strides)
-    out_flat = out.reshape(-1, hidden_size)
+    if out.is_contiguous():
+        # Write directly to output (kernel supports arbitrary strides)
+        out_flat = out.reshape(-1, hidden_size)
+        _rmsnorm_kernel[(tokens,)](
+            x_contig, weight, out_flat,
+            stride_x=x_contig.stride(0), stride_out=out_flat.stride(0),
+            hidden_size=hidden_size, eps=eps, BLOCK=BLOCK,
+        )
+        return out
+
+    # out is a non-contiguous view (e.g. q/k slices from qkv.split): reshape
+    # would return a copy and the kernel would silently write into that copy,
+    # leaving the original tensor untouched. Compute into a temp buffer and
+    # copy the result back so the in-place semantics match PyTorch.
+    tmp = torch.empty_like(x_contig)
     _rmsnorm_kernel[(tokens,)](
-        x_contig, weight, out_flat,
-        stride_x=x_contig.stride(0), stride_out=out_flat.stride(0),
+        x_contig, weight, tmp,
+        stride_x=x_contig.stride(0), stride_out=tmp.stride(0),
         hidden_size=hidden_size, eps=eps, BLOCK=BLOCK,
     )
+    out.copy_(tmp.reshape(orig_shape))
     return out
 
 
 def fused_add_rmsnorm(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float) -> None:
-    x_flat = x.reshape(-1, weight.shape[0])
-    r_flat = residual.reshape(-1, weight.shape[0])
-    tokens, hidden_size = x_flat.shape
+    orig_shape = x.shape
+    hidden_size = weight.shape[0]
+    tokens = x.numel() // hidden_size
     BLOCK = triton.next_power_of_2(hidden_size)
 
-    # Kernel reads X before writing, so in-place modification is safe.
-    # Pass original tensors directly with their strides to avoid copies.
+    if x.is_contiguous() and residual.is_contiguous():
+        # Kernel reads X before writing, so in-place modification is safe.
+        # Pass original tensors directly with their strides to avoid copies.
+        x_flat = x.reshape(-1, hidden_size)
+        r_flat = residual.reshape(-1, hidden_size)
+        _fused_add_rmsnorm_kernel[(tokens,)](
+            x_flat, r_flat, weight,
+            stride_x=x_flat.stride(0), stride_res=r_flat.stride(0),
+            hidden_size=hidden_size, eps=eps, BLOCK=BLOCK,
+        )
+        return
+
+    # Non-contiguous inputs: reshape would copy, so compute into contiguous
+    # buffers and copy the results back into the original tensors.
+    x_c = x.reshape(-1, hidden_size).contiguous()
+    r_c = residual.reshape(-1, hidden_size).contiguous()
     _fused_add_rmsnorm_kernel[(tokens,)](
-        x_flat, r_flat, weight,
-        stride_x=x_flat.stride(0), stride_res=r_flat.stride(0),
+        x_c, r_c, weight,
+        stride_x=x_c.stride(0), stride_res=r_c.stride(0),
         hidden_size=hidden_size, eps=eps, BLOCK=BLOCK,
     )
+    x.copy_(x_c.reshape(orig_shape))
+    residual.copy_(r_c.reshape(orig_shape))
