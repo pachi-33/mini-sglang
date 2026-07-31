@@ -1,31 +1,8 @@
 from __future__ import annotations
 
-import functools
-from typing import TYPE_CHECKING, Tuple
+from typing import Tuple
 
-from .utils import KernelConfig, load_jit, make_cpp_args
-
-if TYPE_CHECKING:
-    import torch
-    from tvm_ffi import Module
-
-DEFAULT_INDEX_KERNEL_CONFIG = KernelConfig(num_threads=128, max_occupancy=1, use_pdl=False)
-
-
-@functools.cache
-def _jit_index_module(
-    element_size: int,
-    *,
-    num_splits: int = 1,
-    config: KernelConfig = DEFAULT_INDEX_KERNEL_CONFIG,
-) -> Module:
-    args = make_cpp_args(element_size, num_splits, *config)
-    return load_jit(
-        "index",
-        *args,
-        cuda_files=["index.cu"],
-        cuda_wrappers=[("launch", f"IndexKernel<{args}>::run")],
-    )
+import torch
 
 
 def indexing(
@@ -38,13 +15,13 @@ def indexing(
     if output is None:
         output = weights.new_empty(indices.shape[0], weights.shape[1])
 
-    element_size = weights.shape[1] * weights.element_size()
-    if element_size % 2048 == 0:
-        num_splits = 4
-    elif element_size % 1024 == 0:
-        num_splits = 2
+    if vocab_range is not None:
+        start, length = vocab_range
+        local_indices = indices.to(torch.int64) - start
+        mask = (local_indices >= 0) & (local_indices < length)
+        safe_indices = local_indices.clamp(0, length - 1)
+        output.zero_()
+        output[mask] = weights[safe_indices[mask]]
     else:
-        num_splits = 1
-    module = _jit_index_module(element_size, num_splits=num_splits)
-    module.launch(weights, indices, output, vocab_range)
+        output[:] = weights[indices]
     return output

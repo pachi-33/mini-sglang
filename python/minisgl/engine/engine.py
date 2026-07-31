@@ -221,15 +221,7 @@ def _adjust_config(config: EngineConfig):
 
     if config.attention_backend == "auto":
         cap = torch.cuda.get_device_capability()
-        if is_sm100_supported():
-            backend = "trtllm"
-        elif is_sm90_supported():
-            backend = "fa,fi"
-        elif cap[0] >= 7 and cap[1] >= 5:
-            backend = "fi"
-        else:
-            # SM70 (V100) or older: use Triton backend
-            backend = "triton"
+        backend = "triton"
         override("attention_backend", backend)
         logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
 
