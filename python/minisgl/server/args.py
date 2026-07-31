@@ -17,6 +17,7 @@ class ServerArgs(SchedulerConfig):
     server_port: int = 1919
     num_tokenizer: int = 0
     silent_output: bool = False
+    pp_config: "PPConfig | None" = None  # PP 模式时非 None
 
     @property
     def share_tokenizer(self) -> bool:
@@ -223,6 +224,13 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         help="Run the server in shell mode.",
     )
 
+    parser.add_argument(
+        "--pp-stages",
+        type=str,
+        default=None,
+        help='Pipeline parallel stage config "gpu:start-end,gpu:start-end,..." e.g. "0:0-14,1:14-28"',
+    )
+
     # Parse arguments
     kwargs = parser.parse_args(args).__dict__.copy()
 
@@ -262,7 +270,26 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     kwargs["tp_info"] = DistributedInfo(0, kwargs["tensor_parallel_size"])
     del kwargs["tensor_parallel_size"]
 
+    pp_spec = kwargs.pop("pp_stages", None)
+    if pp_spec is not None:
+        assert kwargs["tp_info"].size == 1, "PP mode requires --tensor-parallel-size 1"
+        kwargs["pp_config"] = _parse_pp_stages(pp_spec)
+    else:
+        kwargs["pp_config"] = None
+
     result = ServerArgs(**kwargs)
     logger = init_logger(__name__)
     logger.info(f"Parsed arguments:\n{result}")
     return result, run_shell
+
+
+def _parse_pp_stages(spec: str) -> "PPConfig":
+    """Parse "gpu:start-end,gpu:start-end,..." into a PPConfig (validated by build_pp_info)."""
+    from minisgl.distributed.pp import PPConfig, PPStage
+
+    stages = []
+    for token in spec.split(","):
+        gpu_s, range_s = token.split(":")
+        start_s, end_s = range_s.split("-")
+        stages.append(PPStage(gpu=int(gpu_s), layer_range=(int(start_s), int(end_s))))
+    return PPConfig(stages=stages)

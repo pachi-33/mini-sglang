@@ -32,6 +32,11 @@ class SchedulerIOMixin:
             self.send_result = self.offline_send_result
             return  # early exit
 
+        if config.pp_info is not None and not config.pp_info.is_first:
+            # PP 非首级：纯计算 stage，不建 zmq（tokenizer 只连 rank0）；
+            # receive_msg/send_result 由 Scheduler.__init__ 的 PP 块绑定。
+            return
+
         if tp_info.is_primary():
             self._recv_from_tokenizer: Final = ZmqPullQueue(
                 config.zmq_backend_addr,

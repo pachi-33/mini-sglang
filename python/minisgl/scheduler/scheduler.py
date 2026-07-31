@@ -71,6 +71,7 @@ class Scheduler(SchedulerIOMixin):
         self.eos_token_id = self.tokenizer.eos_token_id
         self.token_pool = self.table_manager.token_pool
         self.prefill_budget = config.max_extend_tokens
+        self.offline_mode = config.offline_mode
         # self.config = config
 
         # Initialize the I/O mixin
@@ -84,11 +85,15 @@ class Scheduler(SchedulerIOMixin):
                 self.send_result = self.pp_rankN_send_result  # 非首级不累积结果
 
     def pp_rank0_receive_msg(self, blocking: bool = False) -> List[BaseBackendMsg]:
-        try:
-            msgs = self.offline_receive_msg(blocking=blocking)
-        except RequestAllFinished:
-            broadcast_msgs([ExitMsg()])  # 通知所有子 stage 退出，再继续抛异常
-            raise
+        if self.offline_mode:
+            try:
+                msgs = self.offline_receive_msg(blocking=blocking)
+            except RequestAllFinished:
+                broadcast_msgs([ExitMsg()])  # 通知所有子 stage 退出，再继续抛异常
+                raise
+        else:
+            # server 模式：从 zmq backend 收 tokenizer 消息，再广播给所有 PP stage
+            msgs = self._recv_msg_single_rank(blocking=blocking)
         broadcast_msgs(msgs)  # 每轮都广播（空列表也广播）＝消息同步 + 全流水线屏障
         return msgs
 

@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from minisgl.distributed import DistributedInfo
+from minisgl.distributed.pp import build_pp_info
 from minisgl.utils import init_logger
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
         scheduler = Scheduler(args)
         scheduler.sync_all_ranks()
 
-        if args.tp_info.is_primary():
+        if args.tp_info.is_primary() and (args.pp_info is None or args.pp_info.is_first):
             ack_queue.put("Scheduler is ready")
 
         if args.silent_output:
@@ -31,7 +32,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
             scheduler.run_forever()
         except KeyboardInterrupt:
             logger = init_logger(__name__)
-            if args.tp_info.is_primary():
+            if args.tp_info.is_primary() and (args.pp_info is None or args.pp_info.is_first):
                 print()  # for a clean newline after ^C
                 logger.info("Scheduler exiting gracefully...")
             scheduler.shutdown()
@@ -56,17 +57,32 @@ def launch_server(run_shell: bool = False) -> None:
         # so that we can guarantee all subprocesses are ready
         ack_queue: mp.Queue[str] = mp.Queue()
 
-        for i in range(world_size):
-            new_args = replace(
-                server_args,
-                tp_info=DistributedInfo(i, world_size),
-            )
-            mp.Process(
-                target=_run_scheduler,
-                args=(new_args, ack_queue),
-                daemon=False,
-                name=f"minisgl-TP{i}-scheduler",
-            ).start()
+        if server_args.pp_config is not None:
+            pp_config = server_args.pp_config
+            for rank in range(len(pp_config.stages)):
+                new_args = replace(
+                    server_args,
+                    tp_info=DistributedInfo(0, 1),  # 纯 PP：级内无 TP
+                    pp_info=build_pp_info(pp_config, rank),
+                )
+                mp.Process(
+                    target=_run_scheduler,
+                    args=(new_args, ack_queue),
+                    daemon=False,
+                    name=f"minisgl-PP{rank}-scheduler",
+                ).start()
+        else:
+            for i in range(world_size):
+                new_args = replace(
+                    server_args,
+                    tp_info=DistributedInfo(i, world_size),
+                )
+                mp.Process(
+                    target=_run_scheduler,
+                    args=(new_args, ack_queue),
+                    daemon=False,
+                    name=f"minisgl-TP{i}-scheduler",
+                ).start()
 
         num_tokenizers = server_args.num_tokenizer
         # DeTokenizer, only 1
