@@ -9,12 +9,12 @@
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, List, Tuple
 
 import torch
 
 if TYPE_CHECKING:
-    from minisgl.core import Req
+    from minisgl.core import Batch, Req
     from minisgl.kvcache import BaseKVCachePool
 
 Indice2D = Tuple[torch.Tensor, torch.Tensor]
@@ -72,3 +72,46 @@ class KVView:
 
     def write_tokens(self, write_tuple: Indice2D, tokens: torch.Tensor) -> None:
         self.token_pool[write_tuple] = tokens
+
+    # ---- batch 构造（对应原 scheduler._make_*）----
+    def build_positions(self, batch: Batch, device: torch.device) -> torch.Tensor:
+        reqs = batch.padded_reqs
+        # Fast path for decode: each req has extend_len == 1
+        if all(r.extend_len == 1 for r in reqs):
+            pos = torch.tensor([r.cached_len for r in reqs], dtype=torch.int32, pin_memory=True)
+            return pos.to(device, non_blocking=True)
+        needed_size = sum(r.extend_len for r in reqs)
+        indices_host = torch.empty(needed_size, dtype=torch.int32, pin_memory=True)
+        offset = 0
+        for req in reqs:
+            length = req.extend_len
+            torch.arange(
+                req.cached_len,
+                req.device_len,
+                dtype=torch.int32,
+                out=indices_host[offset : offset + length],
+            )
+            offset += length
+        return indices_host.to(device, non_blocking=True)
+
+    def build_input_tuple(self, batch: Batch, device: torch.device) -> Indice2D:
+        reqs = batch.padded_reqs
+        positions = batch.positions.to(torch.int64)
+        # Fast path for decode: each req has extend_len == 1
+        if all(r.extend_len == 1 for r in reqs):
+            mapping = torch.tensor([r.table_idx for r in reqs], dtype=torch.int64, pin_memory=True)
+            return mapping.to(device, non_blocking=True), positions
+        mapping_host = torch.empty(len(batch.positions), dtype=torch.int64, pin_memory=True)
+        offset = 0
+        for req in reqs:
+            length = req.extend_len
+            mapping_host[offset : offset + length].fill_(req.table_idx)
+            offset += length
+        return mapping_host.to(device, non_blocking=True), positions
+
+    def build_write_tuple(self, batch: Batch, device: torch.device) -> Indice2D:
+        mapping_list = [req.table_idx for req in batch.reqs]
+        mapping_host = torch.tensor(mapping_list, dtype=torch.int64, pin_memory=True)
+        write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
+        write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
+        return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)

@@ -4,6 +4,7 @@ import torch
 
 import minisgl.core as core
 from minisgl.kvcache.naive_cache import NaiveCacheHandle
+from minisgl.scheduler.prefill import ChunkedReq
 from minisgl.scheduler.view import KVView, page_to_slot, slot_to_page
 
 
@@ -88,3 +89,46 @@ class TestGatherWrite:
         view.write_tokens((mapping, seq_lens), torch.tensor([100, 101], dtype=torch.int32))
         assert view.token_pool[0, 4].item() == 100
         assert view.token_pool[0, 5].item() == 101
+
+
+def _make_batch(view: KVView, reqs, phase: str = "prefill") -> core.Batch:
+    batch = core.Batch(reqs=reqs, phase=phase)
+    batch.padded_reqs = reqs
+    return batch
+
+
+class TestBuilders:
+    def test_build_positions_prefill(self):
+        view = _make_view(1, max_rows=4, max_seq=16)
+        req = _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=1)
+        pos = view.build_positions(_make_batch(view, [req]), torch.device("cpu"))
+        assert pos.tolist() == [1, 2, 3, 4]
+
+    def test_build_input_tuple_decode_fast_path(self):
+        view = _make_view(1, max_rows=4, max_seq=16)
+        reqs = [
+            _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=4),
+            _make_req(1, torch.arange(6, dtype=torch.int32), cached_len=5, table_idx=1),
+        ]
+        batch = _make_batch(view, reqs, phase="decode")
+        batch.positions = view.build_positions(batch, torch.device("cpu"))
+        mapping, positions = view.build_input_tuple(batch, torch.device("cpu"))
+        assert mapping.tolist() == [0, 1]
+        assert positions.tolist() == [4, 5]
+
+    def test_build_write_tuple_chunked_uses_minus_one(self):
+        view = _make_view(1, max_rows=4, max_seq=16)
+        dec = _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=4)
+        chunked = ChunkedReq(
+            input_ids=torch.arange(5, dtype=torch.int32),
+            table_idx=1,
+            cached_len=1,
+            output_len=3,
+            uid=1,
+            sampling_params=core.SamplingParams(max_tokens=3),
+            cache_handle=NaiveCacheHandle(),
+        )
+        batch = _make_batch(view, [dec, chunked])
+        mapping, seq_lens = view.build_write_tuple(batch, torch.device("cpu"))
+        assert mapping.tolist() == [0, 1]
+        assert seq_lens.tolist() == [5, -1]
