@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import torch
+
+import minisgl.core as core
+from minisgl.kvcache.naive_cache import NaiveCacheHandle
+from minisgl.scheduler.view import KVView, page_to_slot, slot_to_page
+
+
+def _make_view(page_size: int, max_rows: int = 4, max_seq: int = 16) -> KVView:
+    page_table = torch.zeros((max_rows, max_seq), dtype=torch.int32)
+    token_pool = torch.zeros((max_rows, max_seq), dtype=torch.int32)
+    return KVView(page_table, token_pool, page_size)
+
+
+def _make_req(uid: int, input_ids: torch.Tensor, cached_len: int, output_len: int = 3,
+              table_idx: int | None = None) -> core.Req:
+    return core.Req(
+        input_ids=input_ids,
+        table_idx=table_idx if table_idx is not None else uid,
+        cached_len=cached_len,
+        output_len=output_len,
+        uid=uid,
+        sampling_params=core.SamplingParams(max_tokens=output_len),
+        cache_handle=NaiveCacheHandle(),
+    )
+
+
+class TestSlotPageConversion:
+    def test_slot_to_page_page_size_1(self):
+        slots = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+        assert torch.equal(slot_to_page(slots, 1), slots)
+
+    def test_slot_to_page_page_size_4(self):
+        slots = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int32)
+        assert torch.equal(slot_to_page(slots, 4), torch.tensor([0, 0, 0, 0, 1, 1, 1, 1]))
+
+    def test_page_to_slot_page_size_1_identity(self):
+        pages = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+        assert torch.equal(page_to_slot(pages, 1), pages)
+
+    def test_page_to_slot_page_size_4_expand(self):
+        pages = torch.tensor([0, 4, 8], dtype=torch.int32)
+        assert torch.equal(
+            page_to_slot(pages, 4),
+            torch.arange(12, dtype=torch.int32),
+        )
+
+    def test_slot_page_roundtrip(self):
+        page_size = 4
+        slots = torch.arange(16, dtype=torch.int32)
+        pages = torch.unique(slot_to_page(slots, page_size))
+        back = page_to_slot(pages * page_size, page_size)
+        assert torch.equal(back, slots)
+
+
+class TestKVViewRows:
+    def test_row_slots_and_row_pages(self):
+        view = _make_view(4, max_rows=2, max_seq=16)
+        view.page_table[0, :8] = torch.arange(8, dtype=torch.int32)
+        req = _make_req(0, torch.arange(9, dtype=torch.int32), cached_len=1)
+        assert view.row_slots(req, 0, 8).tolist() == list(range(8))
+        assert view.row_pages(req, 0, 8).tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+
+    def test_write_token_and_page_slice(self):
+        view = _make_view(1, max_rows=2, max_seq=8)
+        view.write_token_slice(0, 1, torch.tensor([10, 11], dtype=torch.int32))
+        view.write_page_slice(0, 1, torch.tensor([5, 6], dtype=torch.int32))
+        assert view.token_pool[0, 1:3].tolist() == [10, 11]
+        assert view.page_table[0, 1:3].tolist() == [5, 6]
+
+
+class TestGatherWrite:
+    def test_gather_input_ids_and_out_loc(self):
+        view = _make_view(1, max_rows=2, max_seq=8)
+        view.token_pool[0, :3] = torch.tensor([5, 6, 7], dtype=torch.int32)
+        view.page_table[0, :3] = torch.tensor([0, 2, 4], dtype=torch.int32)
+        mapping = torch.tensor([0, 0, 0], dtype=torch.int64)
+        positions = torch.tensor([0, 1, 2], dtype=torch.int64)
+        input_tuple = (mapping, positions)
+        assert view.gather_input_ids(input_tuple).tolist() == [5, 6, 7]
+        assert view.gather_out_loc(input_tuple).tolist() == [0, 2, 4]
+
+    def test_write_tokens(self):
+        view = _make_view(1, max_rows=2, max_seq=8)
+        mapping = torch.tensor([0, 0], dtype=torch.int64)
+        seq_lens = torch.tensor([4, 5], dtype=torch.int64)
+        view.write_tokens((mapping, seq_lens), torch.tensor([100, 101], dtype=torch.int32))
+        assert view.token_pool[0, 4].item() == 100
+        assert view.token_pool[0, 5].item() == 101
