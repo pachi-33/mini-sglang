@@ -54,7 +54,15 @@ class CacheManager:
             allocated = page_to_slot(self._allocate(needed_pages), self.page_size)
             write_page_table(self.page_table, allocated, allocation_info, self.page_size)
 
-    def cache_req(self, req: Req, *, finished: bool) -> None:
+    def share_prefix(self, req: Req) -> None:
+        """prefill 完成后：已算前缀入树、去重、挂新 handle 并锁住（保留尾部私有槽位）。"""
+        self._insert_shared_prefix(req, finished=False)
+
+    def release(self, req: Req) -> None:
+        """请求结束/中止：前缀入树、去重、释放尾部私有槽位（无 lock）。"""
+        self._insert_shared_prefix(req, finished=True)
+
+    def _insert_shared_prefix(self, req: Req, *, finished: bool) -> None:
         # ==================================== valid cache region ====================================
         # [0, req.cached_len)                       This part is valid for attention kernel read/write.
         # [0, old_handle.cached_len)                This part is in the prefix cache before prefill.
