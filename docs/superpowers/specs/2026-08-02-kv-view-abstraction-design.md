@@ -27,8 +27,8 @@
 
 ### 1.1 三结构并行、无统一归属
 
-- `page_table`（`engine.py:90`）：全局 `(max_running_req + 1, aligned_max_seq_len)` int32，**存扁平 slot 序号**（不是页号），强制按 `page_size = 1` 处理（`core.py:107` 注释）。`+1` 行是 dummy 请求，指向 dummy 页（`engine.py:110-119`）。
-- `token_pool`（`table.py:11`）：与 page_table 同形，存 device 侧 token id，为 radix 内容匹配提供 key。
+- `page_table`（`engine.py:90`）：全局 `(max_running_req + 1, aligned_max_seq_len)` int32，**存扁平 slot 序号**（不是页号），强制按 `page_size = 1` 处理（`core.py:108` 注释）。`+1` 行是 dummy 请求，指向 dummy 页（`engine.py:110-119`）。
+- `token_pool`（`table.py:11`）：与 page_table 同形，存 device 侧 token id；与 radix 匹配所用的 host 侧 `input_ids`（`cache.py:30`）同源，是它的设备镜像。
 - `kv_cache`（`mha_pool.py:29`）：物理 `(2, num_layers, num_pages, page_size, local_kv_heads, head_dim)`，`store_kv` 按扁平 out_loc 写入（`mha_pool.py:47-58`）。
 
 三者之间没有任何显式映射结构，跨结构的转换散落在各调用点。
@@ -98,7 +98,7 @@
 
 | 辅视图 | 内容 | 消费方 |
 |---|---|---|
-| 辅1 token_ids | 请求的 token id（device token pool 的那一段），也是 radix 内容匹配的 key | `_forward` 取 input_ids、radix `match_prefix` |
+| 辅1 token_ids | 请求的 token id（device token pool 的那一段），与 radix 匹配 key（host 侧 `input_ids`）同源 | `_forward` 取 input_ids、radix `match_prefix` |
 | 辅2 page | `slot // page_size` 的页号序列 | FA 的 page_table 输入、物理页分配粒度、evict 粒度 |
 | 辅3 kvcache tensor | `(num_pages*page_size, n_kv_heads, head_dim)` 物理张量（按层） | attention forward 读写 |
 
