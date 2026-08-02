@@ -4,7 +4,6 @@ import pytest
 import torch
 
 import minisgl.core as core
-import minisgl.scheduler.cache as cache_mod
 from minisgl.kvcache.naive_cache import NaiveCacheHandle
 from minisgl.message import UserMsg
 from minisgl.scheduler.cache import CacheManager
@@ -69,6 +68,12 @@ class TestKVViewRows:
         assert view.row_slots(req, 0, 8).tolist() == list(range(8))
         assert view.row_pages(req, 0, 8).tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
 
+    def test_row_tokens(self):
+        view = _make_view(4, max_rows=2, max_seq=16)
+        view.token_pool[0, :8] = torch.arange(8, dtype=torch.int32) + 100
+        req = _make_req(0, torch.arange(9, dtype=torch.int32), cached_len=1)
+        assert view.row_tokens(req, 0, 8).tolist() == list(range(100, 108))
+
     def test_write_token_and_page_slice(self):
         view = _make_view(1, max_rows=2, max_seq=8)
         view.write_token_slice(0, 1, torch.tensor([10, 11], dtype=torch.int32))
@@ -97,7 +102,7 @@ class TestGatherWrite:
         assert view.token_pool[0, 5].item() == 101
 
 
-def _make_batch(view: KVView, reqs, phase: str = "prefill") -> core.Batch:
+def _make_batch(reqs, phase: str = "prefill") -> core.Batch:
     batch = core.Batch(reqs=reqs, phase=phase)
     batch.padded_reqs = reqs
     return batch
@@ -107,7 +112,7 @@ class TestBuilders:
     def test_build_positions_prefill(self):
         view = _make_view(1, max_rows=4, max_seq=16)
         req = _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=1)
-        pos = view.build_positions(_make_batch(view, [req]), torch.device("cpu"))
+        pos = view.build_positions(_make_batch([req]), torch.device("cpu"))
         assert pos.tolist() == [1, 2, 3, 4]
 
     def test_build_input_tuple_decode_fast_path(self):
@@ -116,7 +121,7 @@ class TestBuilders:
             _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=4),
             _make_req(1, torch.arange(6, dtype=torch.int32), cached_len=5, table_idx=1),
         ]
-        batch = _make_batch(view, reqs, phase="decode")
+        batch = _make_batch(reqs, phase="decode")
         batch.positions = view.build_positions(batch, torch.device("cpu"))
         mapping, positions = view.build_input_tuple(batch, torch.device("cpu"))
         assert mapping.tolist() == [0, 1]
@@ -134,7 +139,7 @@ class TestBuilders:
             sampling_params=core.SamplingParams(max_tokens=3),
             cache_handle=NaiveCacheHandle(),
         )
-        batch = _make_batch(view, [dec, chunked])
+        batch = _make_batch([dec, chunked])
         mapping, seq_lens = view.build_write_tuple(batch, torch.device("cpu"))
         assert mapping.tolist() == [0, 1]
         assert seq_lens.tolist() == [5, -1]

@@ -76,7 +76,6 @@ class Scheduler(SchedulerIOMixin):
         self.finished_reqs: Set[Req] = set()
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_id = self.tokenizer.eos_token_id
-        self.token_pool = self.table_manager.token_pool
         self.prefill_budget = config.max_extend_tokens
         self.offline_mode = config.offline_mode
         # self.config = config

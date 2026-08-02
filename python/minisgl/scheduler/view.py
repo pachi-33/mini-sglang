@@ -172,6 +172,7 @@ def gather_attn_pieces(
         cu_seqlens_q = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0).to(
             device, non_blocking=True
         )
+    # NOTE: global page table treat page_size = 1, we need slice
     new_page_table = torch.stack(
         [page_table[req.table_idx, : max_seqlen_k : page_size] for req in reqs]
     )
