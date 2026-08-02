@@ -45,13 +45,14 @@ def merge_pp_state_dict(
     return result
 
 from minisgl.models.base import BaseLLMModel
+from minisgl.models.qwen3 import Qwen3ForCausalLM
 
 
 class PPModelWrapper(BaseLLMModel):
     """stage 感知包装：只跑本地层切片；首级 embed、末级 norm+lm_head。
     权重直接加载到 base_model（本 wrapper 不透传 load/state_dict 前缀）。"""
 
-    def __init__(self, base_model: BaseLLMModel, pp_info: PPInfo, device: torch.device, dtype: torch.dtype):
+    def __init__(self, base_model: Qwen3ForCausalLM, pp_info: PPInfo, device: torch.device, dtype: torch.dtype):
         self.base_model = base_model
         self.pp_info = pp_info
         self.device = device

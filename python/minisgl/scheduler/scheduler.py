@@ -36,7 +36,7 @@ Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
 class ForwardInput(NamedTuple):
     batch: Batch
     sample_args: BatchSamplingArgs
-    input_tuple: Indice2D  # (token_mapping, positions)
+    input_tuple: Indice2D  # (token_mapping, positions) （所属req位置，page slot ids）
     write_tuple: Indice2D  # (req_mapping, seq_lens or -1)
 
 
@@ -236,7 +236,7 @@ class Scheduler(SchedulerIOMixin):
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = _make_write_tuple(batch, self.device)
         batch.out_loc = self.engine.page_table[input_mapping]
-        self.engine.attn_backend.prepare_metadata(batch)
+        self.engine.ctx.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
             sample_args=self.engine.sampler.prepare(batch),

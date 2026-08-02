@@ -8,6 +8,7 @@ import torch
 
 if TYPE_CHECKING:
     from minisgl.attention import BaseAttnBackend, BaseAttnMetadata
+    from minisgl.attention.triton_backend import TritonBackend
     from minisgl.kvcache import BaseCacheHandle, BaseKVCachePool
     from minisgl.moe import BaseMoeBackend
 
@@ -79,7 +80,7 @@ class Batch:
     # these fields should be set by scheduler
     input_ids: torch.Tensor = field(init=False)
     positions: torch.Tensor = field(init=False)
-    out_loc: torch.Tensor = field(init=False)
+    out_loc: torch.Tensor = field(init=False) # 本次 forward 里每一个被计算的 token，它的 K/V 向量应该写入 KV cache 的哪个物理槽位（flat index）
     padded_reqs: List[Req] = field(init=False)
     # this field should be set by attention backend
     attn_metadata: BaseAttnMetadata = field(init=False)
@@ -106,7 +107,7 @@ class Context:
     page_size: int
     # NOTE: this table always treat page_size = 1
     page_table: torch.Tensor = field(init=False)
-    attn_backend: BaseAttnBackend = field(init=False)
+    attn_backend: TritonBackend = field(init=False)
     moe_backend: BaseMoeBackend = field(init=False)
     kv_cache: BaseKVCachePool = field(init=False)
     _batch: Batch | None = field(default=None, init=False)
