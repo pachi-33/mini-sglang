@@ -69,7 +69,7 @@ class Scheduler(SchedulerIOMixin):
         )
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(
-            self.cache_manager, self.table_manager, self.decode_manager
+            self.cache_manager, self.table_manager, self.decode_manager, self.view
         )
 
         # some alias for easy access

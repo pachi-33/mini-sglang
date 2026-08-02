@@ -8,6 +8,7 @@ from minisgl.core import Batch, Req
 from minisgl.utils import init_logger
 
 from .utils import PendingReq
+from .view import KVView
 
 if TYPE_CHECKING:
     from minisgl.kvcache import BaseCacheHandle
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
     from .cache import CacheManager
     from .decode import DecodeManager
     from .table import TableManager
+
+    from .view import KVView
 
 logger = init_logger(__name__)
 
@@ -35,6 +38,7 @@ class PrefillAdder:
     reserved_size: int
     cache_manager: CacheManager
     table_manager: TableManager
+    view: KVView
 
     def _try_allocate_one(self, req: PendingReq) -> Tuple[BaseCacheHandle, int] | None:
         if self.table_manager.available_size == 0:
@@ -55,10 +59,8 @@ class PrefillAdder:
 
         table_idx = self.table_manager.allocate()
         if cached_len > 0:  # NOTE: set the cached part
-            device_ids = self.table_manager.token_pool[table_idx][:cached_len]
-            page_entry = self.table_manager.page_table[table_idx][:cached_len]
-            device_ids.copy_(req.input_ids[:cached_len].pin_memory(), non_blocking=True)
-            page_entry.copy_(handle.get_matched_indices())
+            self.view.write_token_slice(table_idx, 0, req.input_ids[:cached_len])
+            self.view.write_page_slice(table_idx, 0, handle.get_matched_indices())
 
         return handle, table_idx
 
@@ -77,8 +79,7 @@ class PrefillAdder:
         self.reserved_size += remain_len + pending_req.output_len
         # NOTE: update the tokens ids only; new pages will be allocated in the scheduler
         _slice = slice(cached_len, cached_len + chunk_size)
-        device_ids = self.table_manager.token_pool[table_idx, _slice]
-        device_ids.copy_(pending_req.input_ids[_slice].pin_memory(), non_blocking=True)
+        self.view.write_token_slice(table_idx, cached_len, pending_req.input_ids[_slice])
         return CLS(
             input_ids=pending_req.input_ids[: cached_len + chunk_size],
             table_idx=table_idx,
@@ -118,6 +119,7 @@ class PrefillManager:
     cache_manager: CacheManager
     table_manager: TableManager
     decode_manager: DecodeManager
+    view: KVView
     pending_list: List[PendingReq] = field(default_factory=list)
 
     def add_one_req(self, req: UserMsg) -> None:
@@ -133,6 +135,7 @@ class PrefillManager:
             reserved_size=self.decode_manager.inflight_tokens,
             cache_manager=self.cache_manager,
             table_manager=self.table_manager,
+            view=self.view,
         )
         reqs: List[Req] = []
         chunked_list: List[PendingReq] = []

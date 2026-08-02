@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 import minisgl.core as core
+import minisgl.scheduler.cache as cache_mod
 from minisgl.kvcache.naive_cache import NaiveCacheHandle
-from minisgl.scheduler.prefill import ChunkedReq
+from minisgl.message import UserMsg
+from minisgl.scheduler.cache import CacheManager
+from minisgl.scheduler.decode import DecodeManager
+from minisgl.scheduler.prefill import ChunkedReq, PrefillManager
+from minisgl.scheduler.table import TableManager
 from minisgl.scheduler.view import KVView, page_to_slot, slot_to_page
 
 
@@ -139,3 +145,30 @@ def test_scheduler_module_no_longer_exports_make_helpers():
     assert not hasattr(sched, "_make_positions")
     assert not hasattr(sched, "_make_input_tuple")
     assert not hasattr(sched, "_make_write_tuple")
+
+
+class TestPrefillWrite:
+    @pytest.fixture(autouse=True)
+    def _reset_ctx(self):
+        old_ctx = core._GLOBAL_CTX
+        core._GLOBAL_CTX = None
+        yield
+        core._GLOBAL_CTX = old_ctx
+
+    def test_add_one_req_writes_token_slice_via_view(self):
+        ctx = core.Context(page_size=1)
+        core.set_global_ctx(ctx)
+        page_table = torch.zeros((2, 16), dtype=torch.int32)
+        table = TableManager(2, page_table)
+        cm = CacheManager(8, 1, page_table, type="radix")
+        view = KVView(page_table, table.token_pool, 1)
+        decode = DecodeManager(1)
+        prefill = PrefillManager(cm, table, decode, view)
+        prefill.add_one_req(UserMsg(uid=0, input_ids=torch.arange(5, dtype=torch.int32),
+                                    sampling_params=core.SamplingParams(max_tokens=3)))
+        batch = prefill.schedule_next_batch(prefill_budget=8192)
+        assert batch is not None
+        # TableManager.allocate() pops from the end, so the first allocation is row 1.
+        table_idx = batch.reqs[0].table_idx
+        # token_pool 该行前 5 个 == 提示 token（由 _add_one_req 经 view.write_token_slice 写入）
+        assert table.token_pool[table_idx, :5].tolist() == [0, 1, 2, 3, 4]
