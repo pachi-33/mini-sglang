@@ -11,7 +11,7 @@ from minisgl.scheduler.cache import CacheManager
 from minisgl.scheduler.decode import DecodeManager
 from minisgl.scheduler.prefill import ChunkedReq, PrefillManager
 from minisgl.scheduler.table import TableManager
-from minisgl.scheduler.view import KVView, page_to_slot, slot_to_page
+from minisgl.scheduler.view import KVView, gather_attn_pieces, page_to_slot, slot_to_page
 
 
 def _make_view(page_size: int, max_rows: int = 4, max_seq: int = 16) -> KVView:
@@ -172,3 +172,34 @@ class TestPrefillWrite:
         table_idx = batch.reqs[0].table_idx
         # token_pool 该行前 5 个 == 提示 token（由 _add_one_req 经 view.write_token_slice 写入）
         assert table.token_pool[table_idx, :5].tolist() == [0, 1, 2, 3, 4]
+
+
+class TestAttnPieces:
+    def _setup(self):
+        view = _make_view(2, max_rows=2, max_seq=16)
+        view.page_table[0, :8] = torch.arange(8, dtype=torch.int32)
+        return view
+
+    def test_decode_max_seqlen_q_1_uses_arange(self):
+        view = self._setup()
+        req = _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=4)  # extend_len == 1
+        pieces = gather_attn_pieces([req], view.page_table, 2, torch.device("cpu"))
+        assert pieces.max_seqlen_q == 1
+        assert pieces.cu_seqlens_q.tolist() == [0, 1]
+        assert pieces.cu_seqlens_k.tolist() == [0, 5]
+        assert pieces.cache_seqlens.tolist() == [5]
+
+    def test_prefill_no_cache_hit_cu_q_equals_cu_k(self):
+        view = self._setup()
+        req = _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=0)
+        pieces = gather_attn_pieces([req], view.page_table, 2, torch.device("cpu"))
+        assert pieces.cu_seqlens_q.tolist() == pieces.cu_seqlens_k.tolist() == [0, 5]
+
+    def test_prefill_partial_hit_page_table_sliced(self):
+        view = self._setup()
+        req = _make_req(0, torch.arange(7, dtype=torch.int32), cached_len=2)
+        pieces = gather_attn_pieces([req], view.page_table, 2, torch.device("cpu"))
+        assert pieces.cu_seqlens_q.tolist() == [0, 5]
+        assert pieces.cu_seqlens_k.tolist() == [0, 7]
+        # 原 fa: page_table[0, :7:2] = [0,2,4,6] 再 //2 = [0,1,2,3]
+        assert pieces.page_table.tolist() == [[0, 1, 2, 3]]

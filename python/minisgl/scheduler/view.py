@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, List, NamedTuple, Tuple
 
 import torch
 
@@ -137,3 +137,51 @@ class KVView:
         write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
         write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
         return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)
+
+
+class AttnPieces(NamedTuple):
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_k: torch.Tensor
+    cache_seqlens: torch.Tensor
+    max_seqlen_q: int
+    max_seqlen_k: int
+    page_table: torch.Tensor
+
+
+def gather_attn_pieces(
+    reqs: List[Req],
+    page_table: torch.Tensor,
+    page_size: int,
+    device: torch.device,
+) -> AttnPieces:
+    seqlens_q = [req.extend_len for req in reqs]
+    seqlens_k = [req.device_len for req in reqs]
+    cached_lens = [req.cached_len for req in reqs]
+    max_seqlen_k = max(seqlens_k)
+    max_seqlen_q = max(seqlens_q)
+    CPU_KWARGS = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
+    cache_seqlens = torch.tensor(seqlens_k, **CPU_KWARGS).to(device, non_blocking=True)
+    cu_seqlens_k = torch.tensor([0] + seqlens_k, **CPU_KWARGS).cumsum_(dim=0).to(
+        device, non_blocking=True
+    )
+    if max_seqlen_q == 1:
+        cu_seqlens_q = torch.arange(0, len(reqs) + 1, device=device, dtype=torch.int32)
+    elif all(l == 0 for l in cached_lens):  # prefill with no cache hit
+        cu_seqlens_q = cu_seqlens_k
+    else:  # normal extend prefill, with partial cache hit
+        cu_seqlens_q = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0).to(
+            device, non_blocking=True
+        )
+    new_page_table = torch.stack(
+        [page_table[req.table_idx, : max_seqlen_k : page_size] for req in reqs]
+    )
+    if page_size > 1:
+        new_page_table.div_(page_size, rounding_mode="floor")
+    return AttnPieces(
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        page_table=new_page_table,
+    )
