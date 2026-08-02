@@ -1,0 +1,84 @@
+"""I1: CPU 进程内集成驱动 —— 无 GPU 跑通 调度→分配→元数据→共享→回收 主路径。"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+import minisgl.core as core
+from minisgl.core import Context, SamplingParams
+from minisgl.message import UserMsg
+from minisgl.scheduler.cache import CacheManager
+from minisgl.scheduler.decode import DecodeManager
+from minisgl.scheduler.prefill import PrefillManager
+from minisgl.scheduler.table import TableManager
+from minisgl.scheduler.view import KVView
+
+
+@pytest.fixture(autouse=True)
+def reset_global_ctx():
+    old_ctx = core._GLOBAL_CTX
+    core._GLOBAL_CTX = None
+    yield
+    core._GLOBAL_CTX = old_ctx
+
+
+def _setup(page_size: int, num_pages: int = 8, max_rows: int = 2, max_seq: int = 16):
+    ctx = Context(page_size=page_size)
+    core.set_global_ctx(ctx)
+    page_table = torch.zeros((max_rows, max_seq), dtype=torch.int32)
+    table = TableManager(max_rows, page_table)
+    cm = CacheManager(num_pages, page_size, page_table, type="radix")
+    decode = DecodeManager(page_size)
+    view = KVView(page_table, table.token_pool, page_size)
+    prefill = PrefillManager(cm, table, decode, view)
+    return cm, table, decode, prefill, view, page_table
+
+
+def test_prefill_to_share_to_match_roundtrip():
+    page_size, num_pages, max_seq = 1, 16, 16
+    cm, table, decode, prefill, view, page_table = _setup(page_size, num_pages, max_seq=max_seq)
+    ids = torch.arange(5, dtype=torch.int32)
+
+    # ---- req0: 首次 prefill ----
+    prefill.add_one_req(UserMsg(uid=0, input_ids=ids, sampling_params=SamplingParams(max_tokens=3)))
+    batch = prefill.schedule_next_batch(prefill_budget=8192)
+    assert batch is not None and batch.is_prefill
+    batch.padded_reqs = batch.reqs  # CPU 驱动无 GPU engine，手动设置
+    req = batch.reqs[0]
+
+    cm.allocate_paged(batch.reqs)
+    batch.positions = view.build_positions(batch, torch.device("cpu"))
+    input_tuple = view.build_input_tuple(batch, torch.device("cpu"))
+    write_tuple = view.build_write_tuple(batch, torch.device("cpu"))
+
+    input_ids = view.gather_input_ids(input_tuple)
+    out_loc = view.gather_out_loc(input_tuple)
+    assert torch.equal(input_ids, ids)
+    assert len(out_loc) == 5
+    assert (out_loc >= 0).all() and (out_loc < num_pages * page_size).all()
+
+    for r in batch.reqs:  # 模拟 forward 后的推进
+        r.complete_one()
+    assert req.cached_len == 5 and req.device_len == 6
+    cm.share_prefix(req)  # 运行中：前缀入树 + 锁
+
+    # ---- req1: 共享同一前缀，应全命中 ----
+    prefill.add_one_req(UserMsg(uid=1, input_ids=ids, sampling_params=SamplingParams(max_tokens=3)))
+    batch2 = prefill.schedule_next_batch(prefill_budget=8192)
+    assert batch2 is not None
+    batch2.padded_reqs = batch2.reqs
+    req2 = batch2.reqs[0]
+    # match_req 匹配 input_ids[:input_len-1] = 前 4 token
+    assert req2.cache_handle.cached_len == 4
+    assert req2.extend_len == 1  # 只需算第 5 个 token
+
+    cm.allocate_paged(batch2.reqs)
+    matched = req2.cache_handle.get_matched_indices()
+    cached = req2.cache_handle.cached_len
+    assert torch.equal(view.row_slots(req2, 0, cached), matched[:cached])  # 命中段复制进 req2 行
+
+    # ---- 结束路径：释放尾部、回收、账本守恒 ----
+    req2.complete_one()  # 推进一次，使 extend token 槽位进入 cached 区域
+    cm.release(req2)
+    cm.check_integrity()
