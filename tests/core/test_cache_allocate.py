@@ -9,6 +9,7 @@ import torch
 
 import minisgl.core as core
 from minisgl.scheduler.cache import CacheManager
+from minisgl.scheduler.view import page_to_slot
 
 
 @pytest.fixture(autouse=True)
@@ -20,12 +21,30 @@ def reset_global_ctx():
     core._GLOBAL_CTX = old_ctx
 
 
-def _make_cache_manager(num_pages: int, page_size: int) -> CacheManager:
+def _make_cache_manager(
+    num_pages: int, page_size: int, page_table: torch.Tensor | None = None
+) -> CacheManager:
     """Helper to create a CacheManager with radix cache on CPU."""
-    page_table = torch.empty((1,))
+    if page_table is None:
+        page_table = torch.empty((1,))
     ctx = core.Context(page_size=page_size)
     core.set_global_ctx(ctx)
     return CacheManager(num_pages, page_size, page_table, type="radix")
+
+
+def _make_req_for_allocate(cm, uid: int, cached_len: int, device_len: int):
+    input_ids = torch.arange(device_len, dtype=torch.int32)
+    return core.Req(
+        input_ids=input_ids,
+        table_idx=uid,
+        cached_len=cached_len,
+        output_len=2,
+        uid=uid,
+        sampling_params=core.SamplingParams(max_tokens=2),
+        cache_handle=cm.prefix_cache.match_prefix(input_ids[: cached_len - 1]).cuda_handle
+        if cached_len > 1
+        else cm.prefix_cache.match_prefix(torch.empty(0, dtype=torch.int32)).cuda_handle,
+    )
 
 
 def _insert_evictable(cm: CacheManager, input_ids: torch.Tensor, indices: torch.Tensor):
@@ -159,7 +178,7 @@ class TestAllocateEvictPageAlignment:
 
         # Allocate 2 pages via eviction
         pages = cm._allocate(2)
-        tokens = cm._page_to_token(pages)
+        tokens = page_to_slot(pages, cm.page_size)
 
         # Each page should expand to page_size consecutive tokens
         assert len(tokens) == 2 * page_size
@@ -180,7 +199,7 @@ class TestAllocateEvictPageAlignment:
 
         # Insert those 2 pages into radix cache (simulating a finished request)
         # The token indices come from _page_to_token expansion of the allocated pages
-        token_indices = cm._page_to_token(pages_for_cache)
+        token_indices = page_to_slot(pages_for_cache, cm.page_size)
         n_tokens = len(token_indices)
         input_ids = torch.arange(n_tokens, dtype=torch.int32)
         _insert_evictable(cm, input_ids, token_indices)
@@ -197,6 +216,23 @@ class TestAllocateEvictPageAlignment:
         allocated = cm._allocate(1)
         _assert_all_page_aligned(allocated, page_size, "allocated after evict")
         _assert_all_page_aligned(cm.free_slots, page_size, "_free_slots after evict")
+
+
+def test_allocate_uses_view_functions(page_size: int = 4, num_pages: int = 4):
+    """allocate_paged 迁移后行为必须与旧 _write_page_table 一致。"""
+    import importlib
+
+    page_table = torch.zeros((num_pages, num_pages * page_size), dtype=torch.int32)
+    cm = _make_cache_manager(num_pages, page_size, page_table=page_table)
+    reqs = [_make_req_for_allocate(cm, 0, cached_len=2, device_len=6)]
+    cm.allocate_paged(reqs)
+    row = cm.page_table[0]
+    # cached_len=2 → first_page=1；device_len=6 → last_page=2；写入 [4,8) 四个扁平 token 槽位
+    assert row[:4].tolist() == [0, 0, 0, 0]  # [0, cached_len) 尚未写入
+    assert row[4:8].tolist() == [0, 1, 2, 3]  # 新分配页(页0)展开的 4 个槽位
+    assert row[8:].eq(0).all()
+    assert not hasattr(cm, "_page_to_token")
+    assert not hasattr(importlib.import_module("minisgl.scheduler.cache"), "_write_page_table")
 
 
 if __name__ == "__main__":

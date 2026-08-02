@@ -8,6 +8,8 @@ from minisgl.core import Req
 from minisgl.kvcache import BaseCacheHandle, MatchResult, create_prefix_cache
 from minisgl.utils import div_ceil
 
+from .view import page_to_slot, write_page_table
+
 if TYPE_CHECKING:
     from .utils import PendingReq
 
@@ -49,8 +51,8 @@ class CacheManager:
                 needed_pages += last_page - first_page
                 allocation_info.append((req.table_idx, first_page, last_page))
         if needed_pages > 0:
-            allocated = self._page_to_token(self._allocate(needed_pages))
-            _write_page_table(self.page_table, allocated, allocation_info, self.page_size)
+            allocated = page_to_slot(self._allocate(needed_pages), self.page_size)
+            write_page_table(self.page_table, allocated, allocation_info, self.page_size)
 
     def cache_req(self, req: Req, *, finished: bool) -> None:
         # ==================================== valid cache region ====================================
@@ -115,32 +117,3 @@ class CacheManager:
     def _free(self, indices: torch.Tensor) -> None:
         if len(indices) > 0:
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
-
-    def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:
-        if self.page_size == 1:
-            return pages
-        # [X * page_size] -> [X * page_size, ..., X * page_size + page_size - 1]
-        offsets = torch.arange(self.page_size, device=self.device, dtype=torch.int32)
-        return (pages.unsqueeze(1) + offsets).flatten()
-
-
-def _write_page_table(
-    page_table: torch.Tensor,
-    allocated: torch.Tensor,
-    allocation_info: List[Tuple[int, int, int]],
-    page_size: int,
-) -> None:
-    needed_tokens = len(allocated)
-    table_idx_host = torch.empty(needed_tokens, dtype=torch.int64, pin_memory=True)
-    positions_host = torch.empty(needed_tokens, dtype=torch.int64, pin_memory=True)
-    offset = 0
-    for table_idx, first_page, last_page in allocation_info:
-        first_pos, last_pos = first_page * page_size, last_page * page_size
-        length = last_pos - first_pos
-        table_idx_host[offset : offset + length].fill_(table_idx)
-        torch.arange(first_pos, last_pos, out=positions_host[offset : offset + length])
-        offset += length
-    assert offset == needed_tokens, "Mismatch in allocated tokens and filled tokens."
-    table_idxs = table_idx_host.to(page_table.device, non_blocking=True)
-    offsets = positions_host.to(page_table.device, non_blocking=True)
-    page_table[table_idxs, offsets] = allocated

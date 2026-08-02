@@ -31,6 +31,28 @@ def page_to_slot(pages: torch.Tensor, page_size: int) -> torch.Tensor:
     return (pages.unsqueeze(1) + offsets).flatten()
 
 
+def write_page_table(
+    page_table: torch.Tensor,
+    allocated: torch.Tensor,
+    allocation_info: List[Tuple[int, int, int]],
+    page_size: int,
+) -> None:
+    needed_tokens = len(allocated)
+    table_idx_host = torch.empty(needed_tokens, dtype=torch.int64, pin_memory=True)
+    positions_host = torch.empty(needed_tokens, dtype=torch.int64, pin_memory=True)
+    offset = 0
+    for table_idx, first_page, last_page in allocation_info:
+        first_pos, last_pos = first_page * page_size, last_page * page_size
+        length = last_pos - first_pos
+        table_idx_host[offset : offset + length].fill_(table_idx)
+        torch.arange(first_pos, last_pos, out=positions_host[offset : offset + length])
+        offset += length
+    assert offset == needed_tokens, "Mismatch in allocated tokens and filled tokens."
+    table_idxs = table_idx_host.to(page_table.device, non_blocking=True)
+    offsets = positions_host.to(page_table.device, non_blocking=True)
+    page_table[table_idxs, offsets] = allocated
+
+
 class KVView:
     def __init__(
         self,
