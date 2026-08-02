@@ -132,3 +132,10 @@ class TestBuilders:
         mapping, seq_lens = view.build_write_tuple(batch, torch.device("cpu"))
         assert mapping.tolist() == [0, 1]
         assert seq_lens.tolist() == [5, -1]
+
+
+def test_scheduler_module_no_longer_exports_make_helpers():
+    import minisgl.scheduler.scheduler as sched
+    assert not hasattr(sched, "_make_positions")
+    assert not hasattr(sched, "_make_input_tuple")
+    assert not hasattr(sched, "_make_write_tuple")

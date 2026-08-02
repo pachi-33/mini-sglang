@@ -22,6 +22,7 @@ from .decode import DecodeManager
 from .io import SchedulerIOMixin
 from .prefill import ChunkedReq, PrefillManager
 from .table import TableManager
+from .view import KVView
 
 if TYPE_CHECKING:
     from minisgl.engine import BatchSamplingArgs, ForwardOutput
@@ -59,6 +60,12 @@ class Scheduler(SchedulerIOMixin):
         self.table_manager = TableManager(config.max_running_req, self.engine.page_table)
         self.cache_manager = CacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
+        )
+        self.view = KVView(
+            self.engine.page_table,
+            self.table_manager.token_pool,
+            config.page_size,
+            kv_cache=self.engine.kv_cache,
         )
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(
@@ -232,10 +239,10 @@ class Scheduler(SchedulerIOMixin):
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.reqs)
-        batch.positions = _make_positions(batch, self.device)
-        input_mapping = _make_input_tuple(batch, self.device)
-        write_mapping = _make_write_tuple(batch, self.device)
-        batch.out_loc = self.engine.page_table[input_mapping]
+        batch.positions = self.view.build_positions(batch, self.device)
+        input_mapping = self.view.build_input_tuple(batch, self.device)
+        write_mapping = self.view.build_write_tuple(batch, self.device)
+        batch.out_loc = self.view.gather_out_loc(input_mapping)
         self.engine.ctx.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
@@ -254,53 +261,8 @@ class Scheduler(SchedulerIOMixin):
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
-        batch.input_ids = self.token_pool[input_mapping]
+        batch.input_ids = self.view.gather_input_ids(input_mapping)
         forward_output = self.engine.forward_batch(batch, sample_args)
-        self.token_pool[output_mapping] = forward_output.next_tokens_gpu
+        self.view.write_tokens(output_mapping, forward_output.next_tokens_gpu)
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
-
-
-def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
-    reqs = batch.padded_reqs
-    # Fast path for decode: each req has extend_len == 1
-    if all(r.extend_len == 1 for r in reqs):
-        pos = torch.tensor([r.cached_len for r in reqs], dtype=torch.int32, pin_memory=True)
-        return pos.to(device, non_blocking=True)
-    needed_size = sum(r.extend_len for r in reqs)
-    indices_host = torch.empty(needed_size, dtype=torch.int32, pin_memory=True)
-    offset = 0
-    for req in reqs:
-        length = req.extend_len
-        torch.arange(
-            req.cached_len,
-            req.device_len,
-            dtype=torch.int32,
-            out=indices_host[offset : offset + length],
-        )
-        offset += length
-    return indices_host.to(device, non_blocking=True)
-
-
-def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
-    reqs = batch.padded_reqs
-    positions = batch.positions.to(torch.int64)
-    # Fast path for decode: each req has extend_len == 1
-    if all(r.extend_len == 1 for r in reqs):
-        mapping = torch.tensor([r.table_idx for r in reqs], dtype=torch.int64, pin_memory=True)
-        return mapping.to(device, non_blocking=True), positions
-    mapping_host = torch.empty(len(batch.positions), dtype=torch.int64, pin_memory=True)
-    offset = 0
-    for req in reqs:
-        length = req.extend_len
-        mapping_host[offset : offset + length].fill_(req.table_idx)
-        offset += length
-    return mapping_host.to(device, non_blocking=True), positions
-
-
-def _make_write_tuple(batch: Batch, device: torch.device) -> Indice2D:
-    mapping_list = [req.table_idx for req in batch.reqs]
-    mapping_host = torch.tensor(mapping_list, dtype=torch.int64, pin_memory=True)
-    write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
-    write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
-    return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)
