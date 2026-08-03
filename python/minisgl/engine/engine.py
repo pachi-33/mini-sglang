@@ -269,9 +269,6 @@ class Engine:
             else:
                 logits = self.model.forward()
 
-        for req in batch.reqs:
-            req.complete_one()
-
         if self.pp_info is not None and not self.pp_info.is_last:
             # 非末级：参与 next_tokens 广播（阻塞收），拿到本批采样 token
             next_tokens_cpu = broadcast_next_tokens(None, src=self.pp_info.size - 1)

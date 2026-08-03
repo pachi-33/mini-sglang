@@ -12,7 +12,7 @@ from minisgl.scheduler.cache import CacheManager
 from minisgl.scheduler.decode import DecodeManager
 from minisgl.scheduler.prefill import PrefillManager
 from minisgl.scheduler.token_pool import TokenPoolManager
-from minisgl.scheduler.view import BatchView, KVView
+from minisgl.scheduler.view import BatchView
 
 
 @pytest.fixture(autouse=True)
@@ -30,15 +30,16 @@ def _setup(page_size: int, num_pages: int = 8, max_rows: int = 2, max_seq: int =
     tpm = TokenPoolManager(max_rows, page_table)
     cm = CacheManager(num_pages, page_size, page_table, type="radix")
     decode = DecodeManager(page_size)
-    view = KVView(page_table, tpm.token_pool, page_size)
     batch_view = BatchView(page_table, tpm.token_pool, page_size)
-    prefill = PrefillManager(cm, tpm, decode, view)
-    return cm, prefill, view, page_table, tpm, batch_view
+    prefill = PrefillManager(cm, tpm, decode, batch_view)
+    return cm, tpm, decode, prefill, batch_view, page_table
 
 
 def test_prefill_to_share_to_match_roundtrip():
     page_size, num_pages, max_seq = 1, 16, 16
-    cm, prefill, view, page_table, tpm, batch_view = _setup(page_size, num_pages, max_seq=max_seq)
+    cm, tpm, decode, prefill, batch_view, page_table = _setup(
+        page_size, num_pages, max_seq=max_seq
+    )
     ids = torch.arange(5, dtype=torch.int32)
 
     # ---- req0: 首次 prefill ----
@@ -66,7 +67,7 @@ def test_prefill_to_share_to_match_roundtrip():
     assert (out_loc >= 0).all() and (out_loc < num_pages * page_size).all()
 
     for r in batch.reqs:  # 模拟 forward 后的推进
-        r.complete_one()
+        r.advance()
     assert req.cached_len == 5 and req.device_len == 6
     cm.share_prefix(req)  # 运行中：前缀入树 + 锁
 
@@ -77,15 +78,15 @@ def test_prefill_to_share_to_match_roundtrip():
     batch2.padded_reqs = batch2.reqs
     req2 = batch2.reqs[0]
     # match_req 匹配 input_ids[:input_len-1] = 前 4 token
-    assert req2.cache_handle.cached_len == 4
+    assert req2.view.cache_handle.cached_len == 4
     assert req2.extend_len == 1  # 只需算第 5 个 token
 
     cm.allocate_paged(batch2.reqs)
-    matched = req2.cache_handle.get_matched_indices()
-    cached = req2.cache_handle.cached_len
-    assert torch.equal(view.row_slots(req2, 0, cached), matched[:cached])  # 命中段复制进 req2 行
+    matched = req2.view.cache_handle.get_matched_indices()
+    cached = req2.view.cache_handle.cached_len
+    assert torch.equal(req2.view.slot(0, cached), matched[:cached])  # 命中段复制进 req2 行
 
     # ---- 结束路径：释放尾部、回收、账本守恒 ----
-    req2.complete_one()  # 推进一次，使 extend token 槽位进入 cached 区域
+    req2.advance()  # 推进一次，使 extend token 槽位进入 cached 区域
     cm.release(req2)
     cm.check_integrity()

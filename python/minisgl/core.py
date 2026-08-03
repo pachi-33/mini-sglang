@@ -142,13 +142,13 @@ class Req:
 
 @dataclass
 class Batch:
-    reqs: List[Req]
+    reqs: List[RequestState]
     phase: Literal["prefill", "decode"]
     # these fields should be set by scheduler
     input_ids: torch.Tensor = field(init=False)
     positions: torch.Tensor = field(init=False)
     out_loc: torch.Tensor = field(init=False) # 本次 forward 里每一个被计算的 token，它的 K/V 向量应该写入 KV cache 的哪个物理槽位（flat index）
-    padded_reqs: List[Req] = field(init=False)
+    padded_reqs: List[RequestState] = field(init=False)
     # this field should be set by attention backend
     attn_metadata: BaseAttnMetadata = field(init=False)
 

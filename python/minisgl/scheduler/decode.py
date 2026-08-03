@@ -3,21 +3,26 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Iterable, Set
 
-from minisgl.core import Batch, Req
+from minisgl.core import Batch, Phase, RequestState
 
 
 @dataclass
 class DecodeManager:
     page_size: int
-    running_reqs: Set[Req] = field(default_factory=set)
+    running_reqs: Set[RequestState] = field(default_factory=set)
 
-    def filter_reqs(self, reqs: Iterable[Req]) -> None:
-        self.running_reqs = {req for req in self.running_reqs.union(reqs) if req.can_decode}
+    def filter_reqs(self, reqs: Iterable[RequestState]) -> None:
+        # phase 迁移：prefill 完成（budget<=0）→ DECODE；decode 耗尽 remain_len 自动被筛除
+        for req in reqs:
+            if req.phase == Phase.PREFILL and req.budget <= 0:
+                req.phase = Phase.DECODE
+        union = self.running_reqs.union(reqs)
+        self.running_reqs = {req for req in union if req.phase == Phase.DECODE and req.can_decode}
 
-    def remove_req(self, req: Req) -> None:
+    def remove_req(self, req: RequestState) -> None:
         self.running_reqs.discard(req)
 
-    def abort_req(self, uid: int) -> Req | None:
+    def abort_req(self, uid: int) -> RequestState | None:
         for req in self.running_reqs:
             if req.uid == uid:
                 self.running_reqs.remove(req)

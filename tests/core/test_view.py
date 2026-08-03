@@ -4,19 +4,20 @@ import pytest
 import torch
 
 import minisgl.core as core
+from minisgl.core import Phase, RequestState
 from minisgl.kvcache.naive_cache import NaiveCacheHandle
 from minisgl.message import UserMsg
 from minisgl.scheduler.cache import CacheManager
 from minisgl.scheduler.decode import DecodeManager
-from minisgl.scheduler.prefill import ChunkedReq, PrefillManager
+from minisgl.scheduler.prefill import PrefillManager
 from minisgl.scheduler.token_pool import TokenPoolManager
-from minisgl.scheduler.view import BatchView, KVView, gather_attn_pieces, page_to_slot, slot_to_page
-
-
-def _make_view(page_size: int, max_rows: int = 4, max_seq: int = 16) -> KVView:
-    page_table = torch.zeros((max_rows, max_seq), dtype=torch.int32)
-    token_pool = torch.zeros((max_rows, max_seq), dtype=torch.int32)
-    return KVView(page_table, token_pool, page_size)
+from minisgl.scheduler.view import (
+    BatchView,
+    ReqView,
+    gather_attn_pieces,
+    page_to_slot,
+    slot_to_page,
+)
 
 
 def _make_batch_view(page_size: int, max_rows: int = 4, max_seq: int = 16) -> BatchView:
@@ -26,15 +27,20 @@ def _make_batch_view(page_size: int, max_rows: int = 4, max_seq: int = 16) -> Ba
 
 
 def _make_req(uid: int, input_ids: torch.Tensor, cached_len: int, output_len: int = 3,
-              table_idx: int | None = None) -> core.Req:
-    return core.Req(
-        input_ids=input_ids,
-        table_idx=table_idx if table_idx is not None else uid,
-        cached_len=cached_len,
-        output_len=output_len,
+              table_idx: int | None = None, page_size: int = 1) -> RequestState:
+    table_idx = table_idx if table_idx is not None else uid
+    page_table = torch.zeros((4, 16), dtype=torch.int32)
+    token_pool = torch.zeros((4, 16), dtype=torch.int32)
+    view = ReqView(table_idx, NaiveCacheHandle(), page_table, token_pool, page_size)
+    return RequestState(
         uid=uid,
+        tokens=input_ids,
         sampling_params=core.SamplingParams(max_tokens=output_len),
-        cache_handle=NaiveCacheHandle(),
+        output_len=output_len,
+        phase=Phase.PREFILL,
+        cached_len=cached_len,
+        device_len=len(input_ids),
+        view=view,
     )
 
 
@@ -66,19 +72,19 @@ class TestSlotPageConversion:
         assert torch.equal(back, slots)
 
 
-class TestKVViewRows:
-    def test_row_slots_and_row_pages(self):
-        view = _make_view(4, max_rows=2, max_seq=16)
-        view.page_table[0, :8] = torch.arange(8, dtype=torch.int32)
-        req = _make_req(0, torch.arange(9, dtype=torch.int32), cached_len=1)
-        assert view.row_slots(req, 0, 8).tolist() == list(range(8))
-        assert view.row_pages(req, 0, 8).tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+class TestReqViewRows:
+    def test_slot_and_page_projection(self):
+        page_table = torch.zeros((2, 16), dtype=torch.int32)
+        page_table[0, :8] = torch.arange(8, dtype=torch.int32)
+        view = ReqView(0, None, page_table, torch.zeros((2, 16), dtype=torch.int32), 4)
+        assert view.slot(0, 8).tolist() == list(range(8))
+        assert view.page(0, 8).tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
 
-    def test_row_tokens(self):
-        view = _make_view(4, max_rows=2, max_seq=16)
-        view.token_pool[0, :8] = torch.arange(8, dtype=torch.int32) + 100
-        req = _make_req(0, torch.arange(9, dtype=torch.int32), cached_len=1)
-        assert view.row_tokens(req, 0, 8).tolist() == list(range(100, 108))
+    def test_token_projection(self):
+        token_pool = torch.zeros((2, 16), dtype=torch.int32)
+        token_pool[0, :8] = torch.arange(8, dtype=torch.int32) + 100
+        view = ReqView(0, None, torch.zeros((2, 16), dtype=torch.int32), token_pool, 1)
+        assert view.token(0, 8).tolist() == list(range(100, 108))
 
 
 class TestGatherWrite:
@@ -121,15 +127,9 @@ class TestBuilders:
     def test_build_write_tuple_chunked_uses_minus_one(self):
         view = _make_batch_view(1, max_rows=4, max_seq=16)
         dec = _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=4)
-        chunked = ChunkedReq(
-            input_ids=torch.arange(5, dtype=torch.int32),
-            table_idx=1,
-            cached_len=1,
-            output_len=3,
-            uid=1,
-            sampling_params=core.SamplingParams(max_tokens=3),
-            cache_handle=NaiveCacheHandle(),
-        )
+        chunked = _make_req(1, torch.arange(5, dtype=torch.int32), cached_len=1)
+        chunked.phase = Phase.PREFILL
+        chunked.chunked = True
         batch = _make_batch([dec, chunked])
         mapping, seq_lens = view.write_tuple(batch, torch.device("cpu"))
         assert mapping.tolist() == [0, 1]
@@ -157,24 +157,25 @@ class TestPrefillWrite:
         page_table = torch.zeros((2, 16), dtype=torch.int32)
         table = TokenPoolManager(2, page_table)
         cm = CacheManager(8, 1, page_table, type="radix")
-        view = KVView(page_table, table.token_pool, 1)
+        batch_view = BatchView(page_table, table.token_pool, 1)
         decode = DecodeManager(1)
-        prefill = PrefillManager(cm, table, decode, view)
+        prefill = PrefillManager(cm, table, decode, batch_view)
         prefill.add_one_req(UserMsg(uid=0, input_ids=torch.arange(5, dtype=torch.int32),
                                     sampling_params=core.SamplingParams(max_tokens=3)))
         batch = prefill.schedule_next_batch(prefill_budget=8192)
         assert batch is not None
         # TokenPoolManager.allocate_row() pops from the end, so the first allocation is row 1.
-        table_idx = batch.reqs[0].table_idx
-        # token_pool 该行前 5 个 == 提示 token（由 _add_one_req 经 token_pool_manager 写入）
+        table_idx = batch.reqs[0].view.table_idx
+        # token_pool 该行前 5 个 == 提示 token（由 _write_chunk 经 token_pool_manager 写入）
         assert table.token_pool[table_idx, :5].tolist() == [0, 1, 2, 3, 4]
 
 
 class TestAttnPieces:
     def _setup(self):
-        view = _make_view(2, max_rows=2, max_seq=16)
-        view.page_table[0, :8] = torch.arange(8, dtype=torch.int32)
-        return view
+        page_table = torch.zeros((2, 16), dtype=torch.int32)
+        page_table[0, :8] = torch.arange(8, dtype=torch.int32)
+        token_pool = torch.zeros((2, 16), dtype=torch.int32)
+        return ReqView(0, None, page_table, token_pool, 2)
 
     def test_decode_max_seqlen_q_1_uses_arange(self):
         view = self._setup()

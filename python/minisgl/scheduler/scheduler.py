@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
 
 import torch
-from minisgl.core import Batch, Req, RequestAllFinished
+from minisgl.core import Batch, Phase, RequestAllFinished, RequestState
 from minisgl.distributed.pp import broadcast_msgs
 from minisgl.env import ENV
 from minisgl.message import (
@@ -20,7 +20,7 @@ from .cache import CacheManager
 from .config import SchedulerConfig
 from .decode import DecodeManager
 from .io import SchedulerIOMixin
-from .prefill import ChunkedReq, PrefillManager
+from .prefill import PrefillManager
 from .token_pool import TokenPoolManager
 from .view import BatchView
 
@@ -75,7 +75,7 @@ class Scheduler(SchedulerIOMixin):
         )
 
         # some alias for easy access
-        self.finished_reqs: Set[Req] = set()
+        self.finished_reqs: Set[RequestState] = set()
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_id = self.tokenizer.eos_token_id
         self.prefill_budget = config.max_extend_tokens
@@ -178,10 +178,10 @@ class Scheduler(SchedulerIOMixin):
         batch, (_, next_tokens_cpu, copy_done) = last_data[0].batch, last_data[1]
         copy_done.synchronize()
         reply: List[DetokenizeMsg] = []
-        new_finished_reqs: Set[Req] = set()
+        new_finished_reqs: Set[RequestState] = set()
         with self.cache_manager.lazy_free_region():
             for i, req in enumerate(batch.reqs):
-                if isinstance(req, ChunkedReq):
+                if req.phase == Phase.PREFILL:
                     continue
                 next_token = next_tokens_cpu[i]
                 req.append_host(next_token.unsqueeze(0))
@@ -233,7 +233,7 @@ class Scheduler(SchedulerIOMixin):
             logger.error(f"Unknown message type: {type(msg)}")
             raise NotImplementedError
 
-    def _free_req_resources(self, req: Req) -> None:
+    def _free_req_resources(self, req: RequestState) -> None:
         self.token_pool_manager.free_row(req.table_idx)
         self.cache_manager.release(req)
 
@@ -264,8 +264,8 @@ class Scheduler(SchedulerIOMixin):
         batch, sample_args, input_mapping, output_mapping = forward_input
         batch.input_ids = self.batch_view.input_ids(input_mapping)
         forward_output = self.engine.forward_batch(batch, sample_args)
-        self.token_pool_manager.write_tokens(
-            output_mapping, forward_output.next_tokens_gpu
-        )
-        self.decode_manager.filter_reqs(forward_input.batch.reqs)
+        self.token_pool_manager.write_tokens(output_mapping, forward_output.next_tokens_gpu)
+        for req in batch.reqs:  # 边界推进每轮恰好一次，先于下一轮 _prepare_batch
+            req.advance()
+        self.decode_manager.filter_reqs(batch.reqs)
         return forward_output

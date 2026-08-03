@@ -5,7 +5,7 @@
 - 辅2:    slot // page_size = 页号
 - 辅3:    kv_cache = 物理 KV 张量
 
-模块级纯函数供 cache.py / fa.py 等无类实例处调用；KVView 是统一门面。
+模块级纯函数供 cache.py / fa.py 等无类实例处调用；ReqView 是 per-request 纯投影。
 """
 from __future__ import annotations
 
@@ -51,30 +51,6 @@ def write_page_table(
     table_idxs = table_idx_host.to(page_table.device, non_blocking=True)
     offsets = positions_host.to(page_table.device, non_blocking=True)
     page_table[table_idxs, offsets] = allocated
-
-
-class KVView:
-    def __init__(
-        self,
-        page_table: torch.Tensor,
-        token_pool: torch.Tensor,
-        page_size: int,
-        kv_cache: BaseKVCachePool | None = None,
-    ) -> None:
-        self.page_table = page_table
-        self.token_pool = token_pool
-        self.page_size = page_size
-        self.kv_cache = kv_cache
-
-    # ---- 主视图 / 辅1 / 辅2 切片 ----
-    def row_slots(self, req: Req, lo: int, hi: int) -> torch.Tensor:
-        return self.page_table[req.table_idx, lo:hi]
-
-    def row_tokens(self, req: Req, lo: int, hi: int) -> torch.Tensor:
-        return self.token_pool[req.table_idx, lo:hi]
-
-    def row_pages(self, req: Req, lo: int, hi: int) -> torch.Tensor:
-        return slot_to_page(self.page_table[req.table_idx, lo:hi], self.page_size)
 
 
 class BatchView:
@@ -141,7 +117,7 @@ class BatchView:
     def write_tuple(self, batch: Batch, device: torch.device) -> Indice2D:
         mapping_list = [req.table_idx for req in batch.reqs]
         mapping_host = torch.tensor(mapping_list, dtype=torch.int64, pin_memory=True)
-        write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
+        write_list = [(req.device_len if not req.chunked else -1) for req in batch.reqs]
         write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
         return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)
 

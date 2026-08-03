@@ -1,119 +1,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, List
 
 import torch
-from minisgl.core import Batch, Req
+from minisgl.core import Batch, Phase, RequestState
 from minisgl.utils import init_logger
 
-from .utils import PendingReq
-from .view import KVView
+from .view import BatchView, ReqView
 
 if TYPE_CHECKING:
-    from minisgl.kvcache import BaseCacheHandle
     from minisgl.message import UserMsg
 
     from .cache import CacheManager
     from .decode import DecodeManager
     from .token_pool import TokenPoolManager
 
-    from .view import KVView
-
 logger = init_logger(__name__)
-
-
-class ChunkedReq(Req):
-    def append_host(self, next_token: torch.Tensor) -> None:
-        raise NotImplementedError("ChunkedReq should not be sampled")
-
-    @property
-    def can_decode(self) -> bool:
-        return False  # avoid being added to decode manager
-
-
-@dataclass
-class PrefillAdder:
-    token_budget: int
-    reserved_size: int
-    cache_manager: CacheManager
-    token_pool_manager: TokenPoolManager
-    view: KVView
-
-    def _try_allocate_one(self, req: PendingReq) -> Tuple[BaseCacheHandle, int] | None:
-        if self.token_pool_manager.available_rows == 0:
-            return None
-
-        # TODO: consider host cache match case
-        handle = self.cache_manager.match_req(req).cuda_handle
-        cached_len = handle.cached_len
-        # TODO: better estimate policy
-        extend_len = req.input_len - cached_len
-        estimated_len = extend_len + req.output_len
-
-        if estimated_len + self.reserved_size > self.cache_manager.available_size:
-            return None
-        self.cache_manager.lock(handle)
-        if estimated_len + self.reserved_size > self.cache_manager.available_size:
-            return self.cache_manager.unlock(handle)
-
-        table_idx = self.token_pool_manager.allocate_row()
-        if cached_len > 0:  # NOTE: set the cached part
-            self.token_pool_manager.write_token_slice(table_idx, 0, req.input_ids[:cached_len])
-            self.cache_manager.write_page_slice(table_idx, 0, handle.get_matched_indices())
-
-        return handle, table_idx
-
-    def _add_one_req(
-        self,
-        pending_req: PendingReq,
-        cache_handle: BaseCacheHandle,
-        table_idx: int,
-        cached_len: int,
-    ) -> Req:
-        remain_len = pending_req.input_len - cached_len
-        chunk_size = min(self.token_budget, remain_len)
-        is_chunked = chunk_size < remain_len
-        CLS = ChunkedReq if is_chunked else Req
-        self.token_budget -= chunk_size
-        self.reserved_size += remain_len + pending_req.output_len
-        # NOTE: update the tokens ids only; new pages will be allocated in the scheduler
-        _slice = slice(cached_len, cached_len + chunk_size)
-        self.token_pool_manager.write_token_slice(
-            table_idx, cached_len, pending_req.input_ids[_slice]
-        )
-        return CLS(
-            input_ids=pending_req.input_ids[: cached_len + chunk_size],
-            table_idx=table_idx,
-            cached_len=cached_len,
-            output_len=pending_req.output_len,
-            uid=pending_req.uid,
-            cache_handle=cache_handle,
-            sampling_params=pending_req.sampling_params,
-        )
-
-    def try_add_one(self, pending_req: PendingReq) -> Req | None:
-        if self.token_budget <= 0:
-            return None
-
-        if chunked_req := pending_req.chunked_req:
-            return self._add_one_req(
-                pending_req=pending_req,
-                cache_handle=chunked_req.cache_handle,
-                table_idx=chunked_req.table_idx,
-                cached_len=chunked_req.cached_len,
-            )
-
-        if resource := self._try_allocate_one(pending_req):
-            cache_handle, table_idx = resource
-            return self._add_one_req(
-                pending_req=pending_req,
-                cache_handle=cache_handle,
-                table_idx=table_idx,
-                cached_len=cache_handle.cached_len,
-            )
-
-        return None
 
 
 @dataclass
@@ -121,45 +24,90 @@ class PrefillManager:
     cache_manager: CacheManager
     token_pool_manager: TokenPoolManager
     decode_manager: DecodeManager
-    view: KVView
-    pending_list: List[PendingReq] = field(default_factory=list)
+    batch_view: BatchView
+    pending_list: List[RequestState] = field(default_factory=list)
 
     def add_one_req(self, req: UserMsg) -> None:
-        self.pending_list.append(PendingReq(req.uid, req.input_ids, req.sampling_params))
+        self.pending_list.append(
+            RequestState(
+                uid=req.uid,
+                tokens=req.input_ids,
+                sampling_params=req.sampling_params,
+                output_len=req.sampling_params.max_tokens,
+            )
+        )
 
     def schedule_next_batch(self, prefill_budget: int) -> Batch | None:
         if len(self.pending_list) == 0:
             return None
-
-        # estimated offset due to in-flight decode
-        adder = PrefillAdder(
-            token_budget=prefill_budget,
-            reserved_size=self.decode_manager.inflight_tokens,
-            cache_manager=self.cache_manager,
-            token_pool_manager=self.token_pool_manager,
-            view=self.view,
-        )
-        reqs: List[Req] = []
-        chunked_list: List[PendingReq] = []
-        for pending_req in self.pending_list:
-            if req := adder.try_add_one(pending_req):
-                pending_req.chunked_req = None
-                if isinstance(req, ChunkedReq):
-                    pending_req.chunked_req = req
-                    chunked_list.append(pending_req)
-                reqs.append(req)
-            else:
-                break  # We cannot add more requests
+        token_budget = prefill_budget
+        reserved_size = self.decode_manager.inflight_tokens
+        reqs: List[RequestState] = []
+        chunked_list: List[RequestState] = []
+        for state in self.pending_list:
+            admitted = self._try_admit_or_resume(state, token_budget, reserved_size)
+            if admitted is None:
+                break
+            token_budget -= admitted.extend_len
+            reserved_size += admitted.budget + admitted.output_len
+            if admitted.chunked:
+                chunked_list.append(admitted)
+            reqs.append(admitted)
         if len(reqs) == 0:
             return None
-        self.pending_list = chunked_list + self.pending_list[len(reqs) :]
+        self.pending_list = chunked_list + self.pending_list[len(reqs):]
         return Batch(reqs=reqs, phase="prefill")
 
-    def abort_req(self, uid: int) -> Req | None:
-        for i, req in enumerate(self.pending_list):
-            if req.uid == uid:
+    def _try_admit_or_resume(
+        self, state: RequestState, token_budget: int, reserved_size: int
+    ) -> RequestState | None:
+        if token_budget <= 0:
+            return None
+        if state.phase == Phase.PENDING:
+            return self._admit(state, token_budget, reserved_size)
+        return self._resume_chunk(state, token_budget)
+
+    def _admit(self, state, token_budget, reserved_size) -> RequestState | None:
+        if self.token_pool_manager.available_rows == 0:
+            return None
+        handle = self.cache_manager.match_req(state).cuda_handle
+        cached_len = handle.cached_len
+        extend_len = state.input_len - cached_len
+        estimated_len = extend_len + state.output_len
+        if estimated_len + reserved_size > self.cache_manager.available_size:
+            return None
+        self.cache_manager.lock(handle)
+        if estimated_len + reserved_size > self.cache_manager.available_size:
+            self.cache_manager.unlock(handle)
+            return None
+        row = self.token_pool_manager.allocate_row()
+        if cached_len > 0:  # NOTE: set the cached part
+            self.token_pool_manager.write_token_slice(row, 0, state.tokens[:cached_len])
+            self.cache_manager.write_page_slice(row, 0, handle.get_matched_indices())
+        state.view = ReqView(row, handle, self.batch_view.page_table,
+                             self.batch_view.token_pool, self.batch_view.page_size)
+        return self._write_chunk(state, cached_len, token_budget)
+
+    def _resume_chunk(self, state, token_budget) -> RequestState | None:
+        return self._write_chunk(state, state.cached_len, token_budget)
+
+    def _write_chunk(self, state, cached_len, token_budget) -> RequestState | None:
+        remain_len = state.input_len - cached_len
+        chunk_size = min(token_budget, remain_len)
+        state.phase = Phase.PREFILL
+        state.chunked = chunk_size < remain_len
+        state.cached_len = cached_len
+        state.device_len = cached_len + chunk_size
+        # NOTE: update the tokens ids only; new pages will be allocated in the scheduler
+        _slice = slice(cached_len, cached_len + chunk_size)
+        self.token_pool_manager.write_token_slice(state.table_idx, cached_len, state.tokens[_slice])
+        return state
+
+    def abort_req(self, uid: int) -> RequestState | None:
+        for i, state in enumerate(self.pending_list):
+            if state.uid == uid:
                 self.pending_list.pop(i)
-                return req.chunked_req
+                return state if state.view is not None else None
         return None
 
     @property

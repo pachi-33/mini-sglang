@@ -8,8 +8,9 @@ import pytest
 import torch
 
 import minisgl.core as core
+from minisgl.core import Phase, RequestState
 from minisgl.scheduler.cache import CacheManager
-from minisgl.scheduler.view import page_to_slot
+from minisgl.scheduler.view import ReqView, page_to_slot
 
 
 @pytest.fixture(autouse=True)
@@ -34,16 +35,20 @@ def _make_cache_manager(
 
 def _make_req_for_allocate(cm, uid: int, cached_len: int, device_len: int):
     input_ids = torch.arange(device_len, dtype=torch.int32)
-    return core.Req(
-        input_ids=input_ids,
-        table_idx=uid,
-        cached_len=cached_len,
-        output_len=2,
-        uid=uid,
-        sampling_params=core.SamplingParams(max_tokens=2),
-        cache_handle=cm.prefix_cache.match_prefix(input_ids[: cached_len - 1]).cuda_handle
+    handle = (
+        cm.prefix_cache.match_prefix(input_ids[: cached_len - 1]).cuda_handle
         if cached_len > 1
-        else cm.prefix_cache.match_prefix(torch.empty(0, dtype=torch.int32)).cuda_handle,
+        else cm.prefix_cache.match_prefix(torch.empty(0, dtype=torch.int32)).cuda_handle
+    )
+    return RequestState(
+        uid=uid,
+        tokens=input_ids,
+        sampling_params=core.SamplingParams(max_tokens=2),
+        output_len=2,
+        phase=Phase.PREFILL,
+        cached_len=cached_len,
+        device_len=device_len,
+        view=ReqView(uid, handle, cm.page_table, cm.page_table, 1),
     )
 
 

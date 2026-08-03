@@ -4,14 +4,11 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, List, Tuple
 
 import torch
-from minisgl.core import Req
+from minisgl.core import Phase, RequestState
 from minisgl.kvcache import BaseCacheHandle, MatchResult, create_prefix_cache
 from minisgl.utils import div_ceil
 
 from .view import page_to_slot, write_page_table
-
-if TYPE_CHECKING:
-    from .utils import PendingReq
 
 
 class CacheManager:
@@ -26,7 +23,7 @@ class CacheManager:
         self.page_table = page_table
         self.page_size = page_size
 
-    def match_req(self, req: PendingReq) -> MatchResult:
+    def match_req(self, req: RequestState) -> MatchResult:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
         return self.prefix_cache.match_prefix(req.input_ids[: input_len - 1])
@@ -57,15 +54,15 @@ class CacheManager:
             allocated = page_to_slot(self._allocate(needed_pages), self.page_size)
             write_page_table(self.page_table, allocated, allocation_info, self.page_size)
 
-    def share_prefix(self, req: Req) -> None:
+    def share_prefix(self, req: RequestState) -> None:
         """prefill 完成后：已算前缀入树、去重、挂新 handle 并锁住（保留尾部私有槽位）。"""
         self._insert_shared_prefix(req, finished=False)
 
-    def release(self, req: Req) -> None:
+    def release(self, req: RequestState) -> None:
         """请求结束/中止：前缀入树、去重、释放尾部私有槽位（无 lock）。"""
         self._insert_shared_prefix(req, finished=True)
 
-    def _insert_shared_prefix(self, req: Req, *, finished: bool) -> None:
+    def _insert_shared_prefix(self, req: RequestState, *, finished: bool) -> None:
         # ==================================== valid cache region ====================================
         # [0, req.cached_len)                       This part is valid for attention kernel read/write.
         # [0, old_handle.cached_len)                This part is in the prefix cache before prefill.
@@ -79,7 +76,7 @@ class CacheManager:
         #                                           We should free it if the request has finished.
         insert_ids = req.input_ids[: req.cached_len]
         page_indices = self.page_table[req.table_idx, : req.cached_len]
-        old_handle = req.cache_handle
+        old_handle = req.view.cache_handle
         cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices)
         # unlock until all operations on handle is done
         self.unlock(old_handle)
@@ -88,7 +85,7 @@ class CacheManager:
         if finished:  # this tail part should be freed
             self._free(page_indices[new_handle.cached_len :])
         else:  # keep the tail part, update the handle
-            req.cache_handle = new_handle
+            req.view.cache_handle = new_handle
             self.lock(new_handle)
 
     def check_integrity(self) -> None:
