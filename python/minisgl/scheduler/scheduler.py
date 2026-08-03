@@ -22,7 +22,7 @@ from .decode import DecodeManager
 from .io import SchedulerIOMixin
 from .prefill import ChunkedReq, PrefillManager
 from .token_pool import TokenPoolManager
-from .view import KVView
+from .view import BatchView
 
 if TYPE_CHECKING:
     from minisgl.engine import BatchSamplingArgs, ForwardOutput
@@ -63,7 +63,7 @@ class Scheduler(SchedulerIOMixin):
         self.cache_manager = CacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
         )
-        self.view = KVView(
+        self.batch_view = BatchView(
             self.engine.page_table,
             self.token_pool_manager.token_pool,
             config.page_size,
@@ -71,7 +71,7 @@ class Scheduler(SchedulerIOMixin):
         )
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(
-            self.cache_manager, self.token_pool_manager, self.decode_manager, self.view
+            self.cache_manager, self.token_pool_manager, self.decode_manager, self.batch_view
         )
 
         # some alias for easy access
@@ -240,10 +240,10 @@ class Scheduler(SchedulerIOMixin):
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.reqs)
-        batch.positions = self.view.build_positions(batch, self.device)
-        input_mapping = self.view.build_input_tuple(batch, self.device)
-        write_mapping = self.view.build_write_tuple(batch, self.device)
-        batch.out_loc = self.view.gather_out_loc(input_mapping)
+        batch.positions = self.batch_view.positions(batch, self.device)
+        input_mapping = self.batch_view.input_tuple(batch, self.device)
+        write_mapping = self.batch_view.write_tuple(batch, self.device)
+        batch.out_loc = self.batch_view.out_loc(input_mapping)
         self.engine.ctx.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
@@ -262,7 +262,7 @@ class Scheduler(SchedulerIOMixin):
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
-        batch.input_ids = self.view.gather_input_ids(input_mapping)
+        batch.input_ids = self.batch_view.input_ids(input_mapping)
         forward_output = self.engine.forward_batch(batch, sample_args)
         self.token_pool_manager.write_tokens(
             output_mapping, forward_output.next_tokens_gpu

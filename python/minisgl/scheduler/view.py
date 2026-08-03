@@ -76,15 +76,34 @@ class KVView:
     def row_pages(self, req: Req, lo: int, hi: int) -> torch.Tensor:
         return slot_to_page(self.page_table[req.table_idx, lo:hi], self.page_size)
 
-    # ---- 批量聚散 ----
-    def gather_input_ids(self, input_tuple: Indice2D) -> torch.Tensor:
+
+class BatchView:
+    """批级纯派生：从一组请求 + RequestState 派生 positions/input_tuple/write_tuple/out_loc/input_ids。
+
+    纯读/展平，无任何写动词；engine-facing，对 scheduler 不透明。
+    """
+
+    def __init__(
+        self,
+        page_table: torch.Tensor,
+        token_pool: torch.Tensor,
+        page_size: int,
+        kv_cache: BaseKVCachePool | None = None,
+    ) -> None:
+        self.page_table = page_table
+        self.token_pool = token_pool
+        self.page_size = page_size
+        self.kv_cache = kv_cache
+
+    # ---- 批级聚散（纯读）----
+    def input_ids(self, input_tuple: Indice2D) -> torch.Tensor:
         return self.token_pool[input_tuple]
 
-    def gather_out_loc(self, input_tuple: Indice2D) -> torch.Tensor:
+    def out_loc(self, input_tuple: Indice2D) -> torch.Tensor:
         return self.page_table[input_tuple]
 
-    # ---- batch 构造（对应原 scheduler._make_*）----
-    def build_positions(self, batch: Batch, device: torch.device) -> torch.Tensor:
+    # ---- batch 构造（对应原 scheduler._make_* / KVView.build_*）----
+    def positions(self, batch: Batch, device: torch.device) -> torch.Tensor:
         reqs = batch.padded_reqs
         # Fast path for decode: each req has extend_len == 1
         if all(r.extend_len == 1 for r in reqs):
@@ -104,7 +123,7 @@ class KVView:
             offset += length
         return indices_host.to(device, non_blocking=True)
 
-    def build_input_tuple(self, batch: Batch, device: torch.device) -> Indice2D:
+    def input_tuple(self, batch: Batch, device: torch.device) -> Indice2D:
         reqs = batch.padded_reqs
         positions = batch.positions.to(torch.int64)
         # Fast path for decode: each req has extend_len == 1
@@ -119,7 +138,7 @@ class KVView:
             offset += length
         return mapping_host.to(device, non_blocking=True), positions
 
-    def build_write_tuple(self, batch: Batch, device: torch.device) -> Indice2D:
+    def write_tuple(self, batch: Batch, device: torch.device) -> Indice2D:
         mapping_list = [req.table_idx for req in batch.reqs]
         mapping_host = torch.tensor(mapping_list, dtype=torch.int64, pin_memory=True)
         write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]

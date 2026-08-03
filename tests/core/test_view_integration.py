@@ -12,7 +12,7 @@ from minisgl.scheduler.cache import CacheManager
 from minisgl.scheduler.decode import DecodeManager
 from minisgl.scheduler.prefill import PrefillManager
 from minisgl.scheduler.token_pool import TokenPoolManager
-from minisgl.scheduler.view import KVView
+from minisgl.scheduler.view import BatchView, KVView
 
 
 @pytest.fixture(autouse=True)
@@ -31,13 +31,14 @@ def _setup(page_size: int, num_pages: int = 8, max_rows: int = 2, max_seq: int =
     cm = CacheManager(num_pages, page_size, page_table, type="radix")
     decode = DecodeManager(page_size)
     view = KVView(page_table, tpm.token_pool, page_size)
+    batch_view = BatchView(page_table, tpm.token_pool, page_size)
     prefill = PrefillManager(cm, tpm, decode, view)
-    return cm, prefill, view, page_table, tpm
+    return cm, prefill, view, page_table, tpm, batch_view
 
 
 def test_prefill_to_share_to_match_roundtrip():
     page_size, num_pages, max_seq = 1, 16, 16
-    cm, prefill, view, page_table, tpm = _setup(page_size, num_pages, max_seq=max_seq)
+    cm, prefill, view, page_table, tpm, batch_view = _setup(page_size, num_pages, max_seq=max_seq)
     ids = torch.arange(5, dtype=torch.int32)
 
     # ---- req0: 首次 prefill ----
@@ -48,18 +49,18 @@ def test_prefill_to_share_to_match_roundtrip():
     req = batch.reqs[0]
 
     cm.allocate_paged(batch.reqs)
-    batch.positions = view.build_positions(batch, torch.device("cpu"))
-    input_tuple = view.build_input_tuple(batch, torch.device("cpu"))
-    write_tuple = view.build_write_tuple(batch, torch.device("cpu"))
+    batch.positions = batch_view.positions(batch, torch.device("cpu"))
+    input_tuple = batch_view.input_tuple(batch, torch.device("cpu"))
+    write_tuple = batch_view.write_tuple(batch, torch.device("cpu"))
 
     # write_tuple 描述 prefill 输出 token 的落盘位置（(table_idx, device_len)），
-    # 写入后再从同一位置读回应等值，验证 write_tokens / gather_input_ids 往返一致。
+    # 写入后再从同一位置读回应等值，验证 write_tokens / input_ids 往返一致。
     out_ids = torch.arange(len(write_tuple[0]), dtype=torch.int32) + 100
     tpm.write_tokens(write_tuple, out_ids)
-    assert torch.equal(view.gather_input_ids(write_tuple), out_ids)
+    assert torch.equal(batch_view.input_ids(write_tuple), out_ids)
 
-    input_ids = view.gather_input_ids(input_tuple)
-    out_loc = view.gather_out_loc(input_tuple)
+    input_ids = batch_view.input_ids(input_tuple)
+    out_loc = batch_view.out_loc(input_tuple)
     assert torch.equal(input_ids, ids)
     assert len(out_loc) == 5
     assert (out_loc >= 0).all() and (out_loc < num_pages * page_size).all()
