@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING, List, Literal
 
 import torch
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
     from minisgl.attention.triton_backend import TritonBackend
     from minisgl.kvcache import BaseCacheHandle, BaseKVCachePool
     from minisgl.moe import BaseMoeBackend
+    from minisgl.scheduler.view import ReqView
 
 
 class RequestAllFinished(Exception):
@@ -28,6 +30,71 @@ class SamplingParams:
     @property
     def is_greedy(self) -> bool:
         return (self.temperature <= 0.0 or self.top_k == 1) and self.top_p == 1.0
+
+
+class Phase(Enum):
+    PENDING = 0
+    PREFILL = 1
+    DECODE = 2
+    FINISHED = 3
+
+
+@dataclass(eq=False)
+class RequestState:
+    """请求状态机（scheduler 拥有）。view 准入时物化；pending 请求 view=None。"""
+
+    uid: int
+    tokens: torch.Tensor  # host 侧序列（prompt + 已生成 token）
+    sampling_params: SamplingParams
+    output_len: int
+    phase: Phase = Phase.PENDING
+    cached_len: int = 0
+    device_len: int = 0
+    max_device_len: int = 0
+    chunked: bool = False
+    view: "ReqView | None" = None  # type: ignore[name-defined]
+
+    def __post_init__(self) -> None:
+        if self.max_device_len == 0:
+            self.max_device_len = len(self.tokens) + self.output_len
+
+    @property
+    def input_len(self) -> int:
+        return len(self.tokens)
+
+    @property
+    def remain_len(self) -> int:
+        return self.max_device_len - self.device_len
+
+    @property
+    def extend_len(self) -> int:
+        return self.device_len - self.cached_len
+
+    @property
+    def can_decode(self) -> bool:
+        return self.phase == Phase.DECODE and self.remain_len > 0
+
+    @property
+    def input_ids(self) -> torch.Tensor:
+        return self.tokens
+
+    @property
+    def table_idx(self) -> int:
+        assert self.view is not None, "table_idx requires a materialized view"
+        return self.view.table_idx
+
+    @property
+    def budget(self) -> int:
+        """剩余待算 prompt token 数（= input_len - cached_len）。"""
+        return self.input_len - self.cached_len
+
+    def advance(self) -> None:
+        """= 原 complete_one：边界推进（请求状态，无任何张量写入）。"""
+        self.cached_len = self.device_len
+        self.device_len += 1
+
+    def append_host(self, next_token: torch.Tensor) -> None:
+        self.tokens = torch.cat([self.tokens, next_token])
 
 
 @dataclass(eq=False)

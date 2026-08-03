@@ -15,7 +15,7 @@ import torch
 
 if TYPE_CHECKING:
     from minisgl.core import Batch, Req
-    from minisgl.kvcache import BaseKVCachePool
+    from minisgl.kvcache import BaseCacheHandle, BaseKVCachePool
 
 Indice2D = Tuple[torch.Tensor, torch.Tensor]
 
@@ -144,6 +144,35 @@ class BatchView:
         write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
         write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
         return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)
+
+
+class ReqView:
+    """纯宾语：per-request 的 token/slot/page 投影。无任何管理动词，不持有请求边界。"""
+
+    def __init__(
+        self,
+        table_idx: int,
+        cache_handle: BaseCacheHandle | None,
+        page_table: torch.Tensor,
+        token_pool: torch.Tensor,
+        page_size: int,
+        kv_cache: BaseKVCachePool | None = None,
+    ) -> None:
+        self.table_idx = table_idx
+        self.cache_handle = cache_handle
+        self.page_table = page_table
+        self.token_pool = token_pool
+        self.page_size = page_size
+        self.kv_cache = kv_cache
+
+    def token(self, lo: int, hi: int) -> torch.Tensor:
+        return self.token_pool[self.table_idx, lo:hi]
+
+    def slot(self, lo: int, hi: int) -> torch.Tensor:
+        return self.page_table[self.table_idx, lo:hi]
+
+    def page(self, lo: int, hi: int) -> torch.Tensor:
+        return slot_to_page(self.page_table[self.table_idx, lo:hi], self.page_size)
 
 
 class AttnPieces(NamedTuple):
