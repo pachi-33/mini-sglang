@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, List, NoReturn, Set, Tuple, TypeAlias
 import torch
 from minisgl.core import Batch, Phase, RequestAllFinished, RequestState
 from minisgl.distributed.pp import broadcast_msgs
-from minisgl.engine.engine import ForwardInput
+from minisgl.engine import ForwardInput
 from minisgl.env import ENV
 from minisgl.message import (
     AbortBackendMsg,

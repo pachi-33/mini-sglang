@@ -151,7 +151,7 @@ class TestPrefillWrite:
         yield
         core._GLOBAL_CTX = old_ctx
 
-    def test_add_one_req_writes_token_slice_via_view(self):
+    def test_add_one_req_writes_token_slice_via_token_pool_manager(self):
         ctx = core.Context(page_size=1)
         core.set_global_ctx(ctx)
         page_table = torch.zeros((2, 16), dtype=torch.int32)

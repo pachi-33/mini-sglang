@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List
 
-import torch
 from minisgl.core import Batch, Phase, RequestState
 from minisgl.utils import init_logger
 

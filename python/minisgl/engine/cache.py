@@ -8,6 +8,7 @@ from minisgl.core import RequestState
 from minisgl.kvcache import BaseCacheHandle, MatchResult, create_prefix_cache
 from minisgl.utils import div_ceil
 
+# 纯函数 helper，view 是无环叶子模块；模块级导入安全（本文件约束仅限不导入 scheduler/attention/engine 包）
 from .view import page_to_slot, write_page_table
 
 
