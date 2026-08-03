@@ -90,3 +90,12 @@ def test_prefill_to_share_to_match_roundtrip():
     req2.advance()  # 推进一次，使 extend token 槽位进入 cached 区域
     cm.release(req2)
     cm.check_integrity()
+
+
+def test_scheduler_no_bare_view_calls():
+    import inspect
+    import minisgl.scheduler.scheduler as sched
+
+    src = inspect.getsource(sched.Scheduler._prepare_batch) + inspect.getsource(sched.Scheduler._forward)
+    for forbidden in (".view.build_", ".batch_view.positions", ".cache_manager.allocate_paged"):
+        assert forbidden not in src, f"scheduler 仍裸调 {forbidden}"

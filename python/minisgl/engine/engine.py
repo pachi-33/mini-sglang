@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any, Dict, NamedTuple, Tuple
+from typing import Any, Dict, NamedTuple, Tuple, TypeAlias
 
 import torch
 from minisgl.attention import create_attention_backend
@@ -34,6 +34,17 @@ class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
+
+
+Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
+
+
+# For overlap scheduling, we also need to cache some other data to avoid IMA
+class ForwardInput(NamedTuple):
+    batch: Batch
+    sample_args: BatchSamplingArgs
+    input_tuple: Indice2D  # (token_mapping, positions) （所属req位置，page slot ids）
+    write_tuple: Indice2D  # (req_mapping, seq_lens or -1)
 
 
 class Engine:
@@ -280,6 +291,23 @@ class Engine:
             raise RuntimeError("Memory across TP ranks are imbalanced")
 
         return min_free_memory, max_free_memory
+
+    def prepare_batch(self, batch: Batch) -> "ForwardInput":
+        """engine 拥有的批级装配：pad + 分配 + BatchView 派生 + 元数据 + 采样参数。"""
+        self.graph_runner.pad_batch(batch)
+        self.cache_manager.allocate_paged(batch.reqs)
+        batch.positions = self.batch_view.positions(batch, self.device)
+        input_mapping = self.batch_view.input_tuple(batch, self.device)
+        write_mapping = self.batch_view.write_tuple(batch, self.device)
+        batch.out_loc = self.batch_view.out_loc(input_mapping)
+        batch.input_ids = self.batch_view.input_ids(input_mapping)  # 原 scheduler._forward 的 gather 收进 engine
+        self.ctx.attn_backend.prepare_metadata(batch)
+        return ForwardInput(
+            batch=batch,
+            sample_args=self.sampler.prepare(batch),
+            input_tuple=input_mapping,
+            write_tuple=write_mapping,
+        )
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream

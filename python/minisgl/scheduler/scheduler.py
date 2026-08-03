@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
+from typing import TYPE_CHECKING, List, NoReturn, Set, Tuple, TypeAlias
 
 import torch
 from minisgl.core import Batch, Phase, RequestAllFinished, RequestState
 from minisgl.distributed.pp import broadcast_msgs
+from minisgl.engine.engine import ForwardInput
 from minisgl.env import ENV
 from minisgl.message import (
     AbortBackendMsg,
@@ -22,21 +23,10 @@ from .io import SchedulerIOMixin
 from .prefill import PrefillManager
 
 if TYPE_CHECKING:
-    from minisgl.engine import BatchSamplingArgs, ForwardOutput
+    from minisgl.engine import ForwardOutput
 
 
 logger = init_logger(__name__)
-
-Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
-
-
-# For overlap scheduling, we also need to cache some other data to avoid IMA
-class ForwardInput(NamedTuple):
-    batch: Batch
-    sample_args: BatchSamplingArgs
-    input_tuple: Indice2D  # (token_mapping, positions) （所属req位置，page slot ids）
-    write_tuple: Indice2D  # (req_mapping, seq_lens or -1)
-
 
 ForwardData: TypeAlias = "Tuple[ForwardInput, ForwardOutput]"
 
@@ -226,19 +216,7 @@ class Scheduler(SchedulerIOMixin):
         self.cache_manager.release(req)
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
-        self.engine.graph_runner.pad_batch(batch)
-        self.cache_manager.allocate_paged(batch.reqs)
-        batch.positions = self.batch_view.positions(batch, self.device)
-        input_mapping = self.batch_view.input_tuple(batch, self.device)
-        write_mapping = self.batch_view.write_tuple(batch, self.device)
-        batch.out_loc = self.batch_view.out_loc(input_mapping)
-        self.engine.ctx.attn_backend.prepare_metadata(batch)
-        return ForwardInput(
-            batch=batch,
-            sample_args=self.engine.sampler.prepare(batch),
-            input_tuple=input_mapping,
-            write_tuple=write_mapping,
-        )
+        return self.engine.prepare_batch(batch)
 
     def _schedule_next_batch(self) -> ForwardInput | None:
         # TODO: support other policies: e.g. DECODE first
@@ -250,9 +228,8 @@ class Scheduler(SchedulerIOMixin):
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
-        batch.input_ids = self.batch_view.input_ids(input_mapping)
         forward_output = self.engine.forward_batch(batch, sample_args)
-        self.token_pool_manager.write_tokens(output_mapping, forward_output.next_tokens_gpu)
+        self.engine.token_pool_manager.write_tokens(output_mapping, forward_output.next_tokens_gpu)
         for req in batch.reqs:  # 边界推进每轮恰好一次，先于下一轮 _prepare_batch
             req.advance()
         self.decode_manager.filter_reqs(batch.reqs)
