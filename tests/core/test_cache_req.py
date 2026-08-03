@@ -7,8 +7,8 @@ import torch
 
 import minisgl.core as core
 from minisgl.core import Phase, RequestState, SamplingParams
-from minisgl.scheduler.cache import CacheManager
-from minisgl.scheduler.view import ReqView
+from minisgl.engine.cache import CacheManager
+from minisgl.engine.view import ReqView
 
 
 @pytest.fixture(autouse=True)

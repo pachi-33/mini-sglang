@@ -6,8 +6,8 @@ import pytest
 import torch
 
 import minisgl.core as core
-from minisgl.scheduler.cache import CacheManager
-from minisgl.scheduler.token_pool import TokenPoolManager
+from minisgl.engine.cache import CacheManager
+from minisgl.engine.token_pool import TokenPoolManager
 
 
 @pytest.fixture(autouse=True)

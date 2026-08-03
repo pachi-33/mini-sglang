@@ -65,7 +65,7 @@ class FlashAttentionBackend(BaseAttnBackend):
         )
 
     def prepare_metadata(self, batch: Batch) -> None:
-        from minisgl.scheduler.view import gather_attn_pieces
+        from minisgl.engine.view import gather_attn_pieces
 
         reqs = batch.padded_reqs
         pieces = gather_attn_pieces(

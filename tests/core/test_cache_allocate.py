@@ -9,8 +9,8 @@ import torch
 
 import minisgl.core as core
 from minisgl.core import Phase, RequestState
-from minisgl.scheduler.cache import CacheManager
-from minisgl.scheduler.view import ReqView, page_to_slot
+from minisgl.engine.cache import CacheManager
+from minisgl.engine.view import ReqView, page_to_slot
 
 
 @pytest.fixture(autouse=True)
@@ -237,7 +237,7 @@ def test_allocate_uses_view_functions(page_size: int = 4, num_pages: int = 4):
     assert row[4:8].tolist() == [0, 1, 2, 3]  # 新分配页(页0)展开的 4 个槽位
     assert row[8:].eq(0).all()
     assert not hasattr(cm, "_page_to_token")
-    assert not hasattr(importlib.import_module("minisgl.scheduler.cache"), "_write_page_table")
+    assert not hasattr(importlib.import_module("minisgl.engine.cache"), "_write_page_table")
 
 
 if __name__ == "__main__":

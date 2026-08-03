@@ -7,14 +7,14 @@ import torch
 from minisgl.core import Batch, Phase, RequestState
 from minisgl.utils import init_logger
 
-from .view import BatchView, ReqView
+from minisgl.engine.view import BatchView, ReqView
 
 if TYPE_CHECKING:
     from minisgl.message import UserMsg
 
-    from .cache import CacheManager
+    from minisgl.engine.cache import CacheManager
     from .decode import DecodeManager
-    from .token_pool import TokenPoolManager
+    from minisgl.engine.token_pool import TokenPoolManager
 
 logger = init_logger(__name__)
 

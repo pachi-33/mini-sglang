@@ -8,11 +8,11 @@ import torch
 import minisgl.core as core
 from minisgl.core import Context, SamplingParams
 from minisgl.message import UserMsg
-from minisgl.scheduler.cache import CacheManager
+from minisgl.engine.cache import CacheManager
 from minisgl.scheduler.decode import DecodeManager
 from minisgl.scheduler.prefill import PrefillManager
-from minisgl.scheduler.token_pool import TokenPoolManager
-from minisgl.scheduler.view import BatchView
+from minisgl.engine.token_pool import TokenPoolManager
+from minisgl.engine.view import BatchView
 
 
 @pytest.fixture(autouse=True)

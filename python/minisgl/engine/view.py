@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, List, NamedTuple, Tuple
 import torch
 
 if TYPE_CHECKING:
-    from minisgl.core import Batch, Req
+    from minisgl.core import Batch, RequestState
     from minisgl.kvcache import BaseCacheHandle, BaseKVCachePool
 
 Indice2D = Tuple[torch.Tensor, torch.Tensor]
@@ -161,7 +161,7 @@ class AttnPieces(NamedTuple):
 
 
 def gather_attn_pieces(
-    reqs: List[Req],
+    reqs: List[RequestState],
     page_table: torch.Tensor,
     page_size: int,
     device: torch.device,

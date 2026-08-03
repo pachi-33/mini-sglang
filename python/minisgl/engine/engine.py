@@ -5,7 +5,7 @@ from typing import Any, Dict, NamedTuple, Tuple
 
 import torch
 from minisgl.attention import create_attention_backend
-from minisgl.core import Batch, Context, Req, set_global_ctx
+from minisgl.core import Batch, Context, Phase, RequestState, set_global_ctx
 from minisgl.distributed import (
     destroy_distributed,
     enable_pynccl_distributed,
@@ -20,9 +20,12 @@ from minisgl.models.pp import PPModelWrapper, make_pp_key_filter, merge_pp_state
 from minisgl.moe import create_moe_backend
 from minisgl.utils import div_even, init_logger, is_sm90_supported, is_sm100_supported, torch_dtype
 
+from .cache import CacheManager
 from .config import EngineConfig
 from .graph import GraphRunner, get_free_memory, mem_GB
 from .sample import BatchSamplingArgs, Sampler
+from .token_pool import TokenPoolManager
+from .view import BatchView, ReqView
 
 logger = init_logger(__name__)
 
@@ -93,6 +96,18 @@ class Engine:
             device=self.device,
         )
 
+        # ======================= KV 资源管理器（engine 拥有） ========================
+        self.token_pool_manager = TokenPoolManager(config.max_running_req, self.page_table)
+        self.cache_manager = CacheManager(
+            self.num_pages, config.page_size, self.page_table, config.cache_type
+        )
+        self.batch_view = BatchView(
+            self.page_table,
+            self.token_pool_manager.token_pool,
+            config.page_size,
+            kv_cache=self.kv_cache,
+        )
+
         # ======================= Attention & MoE backend initialization ========================
         self.ctx.attn_backend = self.attn_backend = create_attention_backend(
             config.attention_backend, config.model_config
@@ -107,14 +122,21 @@ class Engine:
         logger.info_rank0(f"Free memory after initialization: {mem_GB(post_free_memory)}")
 
         # ======================= Graph capture initialization ========================
-        self.dummy_req = Req(
-            input_ids=torch.tensor([0], dtype=torch.int32, device="cpu"),
-            table_idx=config.max_running_req,
-            cached_len=0,
-            output_len=1,
+        self.dummy_req = RequestState(
             uid=-1,
+            tokens=torch.tensor([0], dtype=torch.int32, device="cpu"),
             sampling_params=None,  # type: ignore
-            cache_handle=None,  # type: ignore
+            output_len=1,
+            phase=Phase.DECODE,
+            device_len=1,
+            max_device_len=1,
+            view=ReqView(
+                config.max_running_req,
+                None,
+                self.page_table,
+                self.token_pool_manager.token_pool,
+                config.page_size,
+            ),
         )
         self.page_table[self.dummy_req.table_idx].fill_(num_tokens)  # point to dummy page
         self.graph_runner = GraphRunner(

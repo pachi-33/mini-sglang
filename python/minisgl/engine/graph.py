@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List
 
 import torch
-from minisgl.core import Batch, Req, get_global_ctx
+from minisgl.core import Batch, RequestState, get_global_ctx
 from minisgl.distributed import get_tp_info
 from minisgl.utils import init_logger
 from tqdm import tqdm
@@ -87,7 +87,7 @@ class GraphRunner:
         free_memory: int,
         max_seq_len: int,
         vocab_size: int,
-        dummy_req: Req,
+        dummy_req: RequestState,
     ) -> None:
         cuda_graph_bs = _determine_cuda_graph_bs(
             cuda_graph_bs=cuda_graph_bs,

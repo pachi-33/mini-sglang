@@ -16,13 +16,10 @@ from minisgl.message import (
 )
 from minisgl.utils import init_logger, load_tokenizer
 
-from .cache import CacheManager
 from .config import SchedulerConfig
 from .decode import DecodeManager
 from .io import SchedulerIOMixin
 from .prefill import PrefillManager
-from .token_pool import TokenPoolManager
-from .view import BatchView
 
 if TYPE_CHECKING:
     from minisgl.engine import BatchSamplingArgs, ForwardOutput
@@ -57,18 +54,9 @@ class Scheduler(SchedulerIOMixin):
         torch.cuda.set_stream(self.stream)
 
         # initialize other managers
-        self.token_pool_manager = TokenPoolManager(
-            config.max_running_req, self.engine.page_table
-        )
-        self.cache_manager = CacheManager(
-            self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
-        )
-        self.batch_view = BatchView(
-            self.engine.page_table,
-            self.token_pool_manager.token_pool,
-            config.page_size,
-            kv_cache=self.engine.kv_cache,
-        )
+        self.cache_manager = self.engine.cache_manager
+        self.token_pool_manager = self.engine.token_pool_manager
+        self.batch_view = self.engine.batch_view
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(
             self.cache_manager, self.token_pool_manager, self.decode_manager, self.batch_view

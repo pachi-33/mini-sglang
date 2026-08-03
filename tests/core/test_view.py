@@ -7,11 +7,11 @@ import minisgl.core as core
 from minisgl.core import Phase, RequestState
 from minisgl.kvcache.naive_cache import NaiveCacheHandle
 from minisgl.message import UserMsg
-from minisgl.scheduler.cache import CacheManager
+from minisgl.engine.cache import CacheManager
 from minisgl.scheduler.decode import DecodeManager
 from minisgl.scheduler.prefill import PrefillManager
-from minisgl.scheduler.token_pool import TokenPoolManager
-from minisgl.scheduler.view import (
+from minisgl.engine.token_pool import TokenPoolManager
+from minisgl.engine.view import (
     BatchView,
     ReqView,
     gather_attn_pieces,

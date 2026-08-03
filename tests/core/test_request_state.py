@@ -6,7 +6,7 @@ import torch
 
 import minisgl.core as core
 from minisgl.core import Phase, RequestState, SamplingParams
-from minisgl.scheduler.view import ReqView
+from minisgl.engine.view import ReqView
 
 
 def _make_state(uid: int, input_len: int = 5, output_len: int = 3) -> RequestState:
