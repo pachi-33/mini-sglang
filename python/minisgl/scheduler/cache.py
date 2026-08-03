@@ -31,6 +31,9 @@ class CacheManager:
         assert input_len > 0, "Input length must be greater than 0."
         return self.prefix_cache.match_prefix(req.input_ids[: input_len - 1])
 
+    def write_page_slice(self, table_idx: int, start: int, slots: torch.Tensor) -> None:
+        self.page_table[table_idx, start : start + len(slots)] = slots
+
     @property
     def available_size(self) -> int:
         return self.prefix_cache.size_info.evictable_size + len(self.free_slots) * self.page_size

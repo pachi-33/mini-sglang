@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from .cache import CacheManager
     from .decode import DecodeManager
-    from .table import TableManager
+    from .token_pool import TokenPoolManager
 
     from .view import KVView
 
@@ -37,11 +37,11 @@ class PrefillAdder:
     token_budget: int
     reserved_size: int
     cache_manager: CacheManager
-    table_manager: TableManager
+    token_pool_manager: TokenPoolManager
     view: KVView
 
     def _try_allocate_one(self, req: PendingReq) -> Tuple[BaseCacheHandle, int] | None:
-        if self.table_manager.available_size == 0:
+        if self.token_pool_manager.available_rows == 0:
             return None
 
         # TODO: consider host cache match case
@@ -57,10 +57,10 @@ class PrefillAdder:
         if estimated_len + self.reserved_size > self.cache_manager.available_size:
             return self.cache_manager.unlock(handle)
 
-        table_idx = self.table_manager.allocate()
+        table_idx = self.token_pool_manager.allocate_row()
         if cached_len > 0:  # NOTE: set the cached part
-            self.view.write_token_slice(table_idx, 0, req.input_ids[:cached_len])
-            self.view.write_page_slice(table_idx, 0, handle.get_matched_indices())
+            self.token_pool_manager.write_token_slice(table_idx, 0, req.input_ids[:cached_len])
+            self.cache_manager.write_page_slice(table_idx, 0, handle.get_matched_indices())
 
         return handle, table_idx
 
@@ -79,7 +79,9 @@ class PrefillAdder:
         self.reserved_size += remain_len + pending_req.output_len
         # NOTE: update the tokens ids only; new pages will be allocated in the scheduler
         _slice = slice(cached_len, cached_len + chunk_size)
-        self.view.write_token_slice(table_idx, cached_len, pending_req.input_ids[_slice])
+        self.token_pool_manager.write_token_slice(
+            table_idx, cached_len, pending_req.input_ids[_slice]
+        )
         return CLS(
             input_ids=pending_req.input_ids[: cached_len + chunk_size],
             table_idx=table_idx,
@@ -117,7 +119,7 @@ class PrefillAdder:
 @dataclass
 class PrefillManager:
     cache_manager: CacheManager
-    table_manager: TableManager
+    token_pool_manager: TokenPoolManager
     decode_manager: DecodeManager
     view: KVView
     pending_list: List[PendingReq] = field(default_factory=list)
@@ -134,7 +136,7 @@ class PrefillManager:
             token_budget=prefill_budget,
             reserved_size=self.decode_manager.inflight_tokens,
             cache_manager=self.cache_manager,
-            table_manager=self.table_manager,
+            token_pool_manager=self.token_pool_manager,
             view=self.view,
         )
         reqs: List[Req] = []

@@ -76,24 +76,12 @@ class KVView:
     def row_pages(self, req: Req, lo: int, hi: int) -> torch.Tensor:
         return slot_to_page(self.page_table[req.table_idx, lo:hi], self.page_size)
 
-    # ---- 写入 ----
-    def write_token_slice(self, table_idx: int, start: int, src: torch.Tensor) -> None:
-        self.token_pool[table_idx, start : start + len(src)].copy_(
-            src.pin_memory(), non_blocking=True
-        )
-
-    def write_page_slice(self, table_idx: int, start: int, slots: torch.Tensor) -> None:
-        self.page_table[table_idx, start : start + len(slots)] = slots
-
     # ---- 批量聚散 ----
     def gather_input_ids(self, input_tuple: Indice2D) -> torch.Tensor:
         return self.token_pool[input_tuple]
 
     def gather_out_loc(self, input_tuple: Indice2D) -> torch.Tensor:
         return self.page_table[input_tuple]
-
-    def write_tokens(self, write_tuple: Indice2D, tokens: torch.Tensor) -> None:
-        self.token_pool[write_tuple] = tokens
 
     # ---- batch 构造（对应原 scheduler._make_*）----
     def build_positions(self, batch: Batch, device: torch.device) -> torch.Tensor:

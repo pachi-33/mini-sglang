@@ -9,7 +9,7 @@ from minisgl.message import UserMsg
 from minisgl.scheduler.cache import CacheManager
 from minisgl.scheduler.decode import DecodeManager
 from minisgl.scheduler.prefill import ChunkedReq, PrefillManager
-from minisgl.scheduler.table import TableManager
+from minisgl.scheduler.token_pool import TokenPoolManager
 from minisgl.scheduler.view import KVView, gather_attn_pieces, page_to_slot, slot_to_page
 
 
@@ -74,13 +74,6 @@ class TestKVViewRows:
         req = _make_req(0, torch.arange(9, dtype=torch.int32), cached_len=1)
         assert view.row_tokens(req, 0, 8).tolist() == list(range(100, 108))
 
-    def test_write_token_and_page_slice(self):
-        view = _make_view(1, max_rows=2, max_seq=8)
-        view.write_token_slice(0, 1, torch.tensor([10, 11], dtype=torch.int32))
-        view.write_page_slice(0, 1, torch.tensor([5, 6], dtype=torch.int32))
-        assert view.token_pool[0, 1:3].tolist() == [10, 11]
-        assert view.page_table[0, 1:3].tolist() == [5, 6]
-
 
 class TestGatherWrite:
     def test_gather_input_ids_and_out_loc(self):
@@ -92,14 +85,6 @@ class TestGatherWrite:
         input_tuple = (mapping, positions)
         assert view.gather_input_ids(input_tuple).tolist() == [5, 6, 7]
         assert view.gather_out_loc(input_tuple).tolist() == [0, 2, 4]
-
-    def test_write_tokens(self):
-        view = _make_view(1, max_rows=2, max_seq=8)
-        mapping = torch.tensor([0, 0], dtype=torch.int64)
-        seq_lens = torch.tensor([4, 5], dtype=torch.int64)
-        view.write_tokens((mapping, seq_lens), torch.tensor([100, 101], dtype=torch.int32))
-        assert view.token_pool[0, 4].item() == 100
-        assert view.token_pool[0, 5].item() == 101
 
 
 def _make_batch(reqs, phase: str = "prefill") -> core.Batch:
@@ -164,7 +149,7 @@ class TestPrefillWrite:
         ctx = core.Context(page_size=1)
         core.set_global_ctx(ctx)
         page_table = torch.zeros((2, 16), dtype=torch.int32)
-        table = TableManager(2, page_table)
+        table = TokenPoolManager(2, page_table)
         cm = CacheManager(8, 1, page_table, type="radix")
         view = KVView(page_table, table.token_pool, 1)
         decode = DecodeManager(1)
@@ -173,9 +158,9 @@ class TestPrefillWrite:
                                     sampling_params=core.SamplingParams(max_tokens=3)))
         batch = prefill.schedule_next_batch(prefill_budget=8192)
         assert batch is not None
-        # TableManager.allocate() pops from the end, so the first allocation is row 1.
+        # TokenPoolManager.allocate_row() pops from the end, so the first allocation is row 1.
         table_idx = batch.reqs[0].table_idx
-        # token_pool 该行前 5 个 == 提示 token（由 _add_one_req 经 view.write_token_slice 写入）
+        # token_pool 该行前 5 个 == 提示 token（由 _add_one_req 经 token_pool_manager 写入）
         assert table.token_pool[table_idx, :5].tolist() == [0, 1, 2, 3, 4]
 
 

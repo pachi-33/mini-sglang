@@ -21,7 +21,7 @@ from .config import SchedulerConfig
 from .decode import DecodeManager
 from .io import SchedulerIOMixin
 from .prefill import ChunkedReq, PrefillManager
-from .table import TableManager
+from .token_pool import TokenPoolManager
 from .view import KVView
 
 if TYPE_CHECKING:
@@ -57,19 +57,21 @@ class Scheduler(SchedulerIOMixin):
         torch.cuda.set_stream(self.stream)
 
         # initialize other managers
-        self.table_manager = TableManager(config.max_running_req, self.engine.page_table)
+        self.token_pool_manager = TokenPoolManager(
+            config.max_running_req, self.engine.page_table
+        )
         self.cache_manager = CacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
         )
         self.view = KVView(
             self.engine.page_table,
-            self.table_manager.token_pool,
+            self.token_pool_manager.token_pool,
             config.page_size,
             kv_cache=self.engine.kv_cache,
         )
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(
-            self.cache_manager, self.table_manager, self.decode_manager, self.view
+            self.cache_manager, self.token_pool_manager, self.decode_manager, self.view
         )
 
         # some alias for easy access
@@ -232,7 +234,7 @@ class Scheduler(SchedulerIOMixin):
             raise NotImplementedError
 
     def _free_req_resources(self, req: Req) -> None:
-        self.table_manager.free(req.table_idx)
+        self.token_pool_manager.free_row(req.table_idx)
         self.cache_manager.release(req)
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
@@ -262,6 +264,8 @@ class Scheduler(SchedulerIOMixin):
         batch, sample_args, input_mapping, output_mapping = forward_input
         batch.input_ids = self.view.gather_input_ids(input_mapping)
         forward_output = self.engine.forward_batch(batch, sample_args)
-        self.view.write_tokens(output_mapping, forward_output.next_tokens_gpu)
+        self.token_pool_manager.write_tokens(
+            output_mapping, forward_output.next_tokens_gpu
+        )
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
