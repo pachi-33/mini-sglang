@@ -106,13 +106,13 @@ def _make_batch(reqs, phase: str = "prefill") -> core.Batch:
 
 
 class TestBuilders:
-    def test_build_positions_prefill(self):
+    def test_positions_prefill(self):
         view = _make_batch_view(1, max_rows=4, max_seq=16)
         req = _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=1)
         pos = view.positions(_make_batch([req]), torch.device("cpu"))
         assert pos.tolist() == [1, 2, 3, 4]
 
-    def test_build_input_tuple_decode_fast_path(self):
+    def test_input_tuple_decode_fast_path(self):
         view = _make_batch_view(1, max_rows=4, max_seq=16)
         reqs = [
             _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=4),
@@ -124,7 +124,7 @@ class TestBuilders:
         assert mapping.tolist() == [0, 1]
         assert positions.tolist() == [4, 5]
 
-    def test_build_write_tuple_chunked_uses_minus_one(self):
+    def test_write_tuple_chunked_uses_minus_one(self):
         view = _make_batch_view(1, max_rows=4, max_seq=16)
         dec = _make_req(0, torch.arange(5, dtype=torch.int32), cached_len=4)
         chunked = _make_req(1, torch.arange(5, dtype=torch.int32), cached_len=1)
