@@ -10,7 +10,7 @@ import torch
 if TYPE_CHECKING:
     from minisgl.attention import BaseAttnBackend, BaseAttnMetadata
     from minisgl.attention.triton_backend import TritonBackend
-    from minisgl.kvcache import BaseKVCachePool
+    from minisgl.kvcache import BaseKVCachePool, LinearAttnStatePool
     from minisgl.moe import BaseMoeBackend
     from minisgl.engine.view import ReqView
 
@@ -134,6 +134,7 @@ class Context:
     attn_backend: TritonBackend = field(init=False)
     moe_backend: BaseMoeBackend = field(init=False)
     kv_cache: BaseKVCachePool = field(init=False)
+    gated_delta_state: "LinearAttnStatePool | None" = field(default=None, init=False)
     _batch: Batch | None = field(default=None, init=False)
 
     @property

@@ -15,9 +15,10 @@ def _apply_rope_kernel(
     num_heads: tl.constexpr,
     num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
-    half_dim: tl.constexpr,
+    rotary_dim: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
 ):
+    half_dim: tl.constexpr = rotary_dim // 2
     token_idx = tl.program_id(0)
     pos = tl.load(POSITIONS + token_idx)
 
@@ -67,12 +68,12 @@ def apply_rope_with_cos_sin_cache_inplace(
     query: torch.Tensor,
     key: torch.Tensor,
     head_size: int,
+    rotary_dim: int,
     cos_sin_cache: torch.Tensor,
 ) -> None:
     tokens = positions.shape[0]
     num_qo_heads = query.shape[-1] // head_size
     num_kv_heads = key.shape[-1] // head_size
-    half_dim = head_size // 2
 
     BLOCK_HEADS = max(triton.next_power_of_2(max(num_qo_heads, num_kv_heads)), 1)
 
@@ -84,6 +85,6 @@ def apply_rope_with_cos_sin_cache_inplace(
         num_heads=num_qo_heads,
         num_kv_heads=num_kv_heads,
         head_dim=head_size,
-        half_dim=half_dim,
+        rotary_dim=rotary_dim,
         BLOCK_HEADS=BLOCK_HEADS,
     )

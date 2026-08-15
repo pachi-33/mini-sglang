@@ -32,6 +32,60 @@ class _LinearTPImpl(BaseOP):
         return F.linear(x, self.weight, self.bias)
 
 
+_QGROUP = 128  # AutoRound group size
+_BITS = 4
+
+
+class AutoRoundLinear(BaseOP):
+    """INT4 AutoRound (auto_round:auto_gptq, transposed) quantized linear.
+
+    Packed layout (from the Qwen3.5 int4 checkpoint):
+      qweight  int32 [in//8, out]          -- 8 consecutive input rows per int32
+      qzeros   int32 [in//128, out//8]     -- 8 output zero-points per int32
+      scales   fp16  [in//128, out]
+    Dequant (fp32, per-forward): w[i,o] = scales[i//128,o] * (q(i,o) - (zeros(o)+1)).
+    forward: out = x.float() @ W_fp32, cast back to x.dtype.  The fp32 dequant
+    keeps maximal precision vs fp16; memory stays bounded since we only hold one
+    layer's packed weights and dequantize on demand (never caching all layers).
+    """
+
+    def __init__(self, in_features: int, out_features: int) -> None:
+        self.in_features = in_features
+        self.out_features = out_features
+        self.qweight = torch.empty(
+            (in_features // 8, out_features), dtype=torch.int32
+        )
+        self.qzeros = torch.empty(
+            (in_features // _QGROUP, (out_features + 7) // 8), dtype=torch.int32
+        )
+        self.scales = torch.empty(
+            (in_features // _QGROUP, out_features), dtype=torch.float16
+        )
+
+    def dequant(self) -> torch.Tensor:
+        qweight, qzeros, scales = self.qweight, self.qzeros, self.scales
+        d = qweight.device
+        in_size, out_size = self.in_features, self.out_features
+        in_groups = in_size // _QGROUP
+        q_int = (
+            (qweight.unsqueeze(2) >> (_BITS * torch.arange(8, device=d)))
+            & ((1 << _BITS) - 1)
+        ).transpose(1, 2).reshape(in_size, out_size).float()
+        zeros = (
+            (qzeros.unsqueeze(2) >> (_BITS * torch.arange(8, device=d)))
+            & ((1 << _BITS) - 1)
+        ).transpose(1, 2).reshape(in_groups, out_size).float()
+        w = (
+            scales.float().unsqueeze(1)
+            * (q_int.reshape(in_groups, _QGROUP, out_size) - (zeros.unsqueeze(1) + 1))
+        ).reshape(in_size, out_size)
+        return w
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.dequant()
+        return (x.float() @ w).to(x.dtype)
+
+
 class LinearReplicated(_LinearTPImpl):
     """
     Linear layer where weights are replicated (not sharded) across all TP ranks.

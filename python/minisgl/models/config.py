@@ -32,16 +32,32 @@ class ModelConfig:
     norm_topk_prob: bool
     model_type: str
     architectures: list[str]
+    # Qwen3.5: alternating linear_attention / full_attention schedule
+    layer_types: list[str] | None = None
+    partial_rotary_factor: float = 1.0
+    # Qwen3.5 linear-attention (GatedDeltaNet) hyperparams (transformers defaults)
+    num_k_heads: int = 16
+    num_v_heads: int = 48
+    head_k_dim: int = 128
+    head_v_dim: int = 128
+    conv1d_kernel_size: int = 4
+    expand: int = 2
 
     @property
     def is_moe(self) -> bool:
         return "moe" in self.model_type
+
+    @property
+    def is_qwen3_5(self) -> bool:
+        return self.model_type == "qwen3_5_text"
 
     @classmethod
     def from_hf(cls, config: PretrainedConfig) -> ModelConfig:
         if hasattr(config, "text_config") and config.text_config is not None:
             top = config
             config = config.text_config
+            if isinstance(config, dict):
+                config = PretrainedConfig(**config)
             for attr in ("architectures", "rope_theta", "rope_scaling"):
                 if not getattr(config, attr, None) and getattr(top, attr, None):
                     setattr(config, attr, getattr(top, attr))
@@ -56,9 +72,21 @@ class ModelConfig:
         norm_topk_prob = getattr(config, "norm_topk_prob", False)
         architectures = getattr(config, "architectures", ["LlamaForCausalLM"])
 
-        # Llama/Qwen: rope_theta is a direct attr; Mistral: it's inside rope_scaling dict
+        # Llama/Qwen: rope_theta is a direct attr; Mistral: inside rope_scaling;
+        # Qwen3.5: inside rope_parameters. Fall back to a safe default.
         rope_scaling = getattr(config, "rope_scaling", None)
-        rope_theta = getattr(config, "rope_theta", None) or rope_scaling["rope_theta"]
+        rope_parameters = getattr(config, "rope_parameters", None)
+        rope_theta = getattr(config, "rope_theta", None)
+        if rope_theta is None and rope_scaling is not None:
+            rope_theta = rope_scaling.get("rope_theta")
+        if rope_theta is None and rope_parameters is not None:
+            rope_theta = rope_parameters.get("rope_theta")
+        if rope_theta is None:
+            rope_theta = 1000000.0
+
+        layer_types = getattr(config, "layer_types", None)
+        partial_rotary_factor = getattr(config, "partial_rotary_factor", 1.0)
+        rotary_dim = int(head_dim * partial_rotary_factor)
 
         return cls(
             num_layers=config.num_hidden_layers,
@@ -73,7 +101,7 @@ class ModelConfig:
             tie_word_embeddings=tie_word_embeddings,
             rotary_config=RotaryConfig(
                 head_dim=head_dim,
-                rotary_dim=head_dim,
+                rotary_dim=rotary_dim,
                 max_position=config.max_position_embeddings,
                 base=rope_theta,
                 scaling=rope_scaling,
@@ -84,4 +112,12 @@ class ModelConfig:
             norm_topk_prob=norm_topk_prob,
             model_type=model_type,
             architectures=architectures,
+            layer_types=layer_types,
+            partial_rotary_factor=partial_rotary_factor,
+            num_k_heads=getattr(config, "num_k_heads", 16),
+            num_v_heads=getattr(config, "num_v_heads", 48),
+            head_k_dim=getattr(config, "head_k_dim", 128),
+            head_v_dim=getattr(config, "head_v_dim", 128),
+            conv1d_kernel_size=getattr(config, "conv1d_kernel_size", 4),
+            expand=getattr(config, "expand", 2),
         )

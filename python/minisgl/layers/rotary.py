@@ -20,7 +20,8 @@ class RotaryEmbedding(StateLessOP):
     ) -> None:
         super().__init__()
         self.head_size = head_size
-        assert rotary_dim == head_size
+        self.rotary_dim = rotary_dim
+        assert rotary_dim <= head_size and rotary_dim % 2 == 0
         inv_freq = 1.0 / (base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
         if post_process is not None:
             inv_freq = post_process(inv_freq)
@@ -47,6 +48,7 @@ class RotaryEmbedding(StateLessOP):
             query=query,
             key=key,
             head_size=self.head_size,
+            rotary_dim=self.rotary_dim,
             cos_sin_cache=self._cos_sin_cache,
         )
         return query, key

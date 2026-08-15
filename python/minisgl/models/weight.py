@@ -96,14 +96,31 @@ def load_weight(
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for ckpt_name in f.keys():
                 # Strip multimodal wrapper prefix, skip vision/projector weights
-                if ckpt_name.startswith(("vision_tower.", "multi_modal_projector.")):
+                if ckpt_name.startswith(
+                    ("vision_tower.", "multi_modal_projector.", "model.visual.", "mtp.")
+                ):
                     continue
-                name = ckpt_name.removeprefix("language_model.")
+                # Multimodal checkpoints wrap the LLM under "model.language_model.".
+                # Strip just "language_model." (keeping the leading "model.") so
+                # "model.language_model.layers.0.x" -> "model.layers.0.x".
+                name = ckpt_name.replace("model.language_model.", "model.", 1)
                 if filter_fn is not None and not filter_fn(name):
                     continue
                 raw = f.get_tensor(ckpt_name)
-                tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config.num_kv_heads)
+                if config.is_qwen3_5:
+                    # Quantized qwen3_5: never TP-shard (int32 qweight/qzeros shapes
+                    # break the shard heuristics and we never TP-shard this model)
+                    # and never merge q/k/v_proj or gate/up_proj (they are separate
+                    # in this checkpoint). Every key is yielded as-is, in its
+                    # checkpoint dtype (int32 qweight/qzeros, fp16 everything else).
+                    tensor = raw
+                else:
+                    tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config.num_kv_heads)
                 del raw
+
+                if config.is_qwen3_5:
+                    yield name, tensor
+                    continue
 
                 if (info := _get_merge_info(name)) is None:
                     out = (name, tensor)

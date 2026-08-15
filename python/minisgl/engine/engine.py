@@ -13,7 +13,7 @@ from minisgl.distributed import (
     set_tp_info,
 )
 from minisgl.distributed.pp import broadcast_next_tokens, validate_pp_info
-from minisgl.kvcache import create_kvcache_pool
+from minisgl.kvcache import create_kvcache_pool, create_linearattn_pool
 from minisgl.layers import set_rope_device
 from minisgl.models import create_model, load_weight
 from minisgl.models.pp import PPModelWrapper, make_pp_key_filter, merge_pp_state_dict
@@ -96,6 +96,20 @@ class Engine:
                 else {}
             ),
         )
+        if config.model_config.is_qwen3_5:
+            # Qwen3.5 linear-attention (GatedDeltaNet) layers keep a per-request
+            # conv_state (fp16) + recur_state (fp32) instead of paged KV. One slot
+            # per page-table row, so request i's state lives at table_idx == i.
+            self.ctx.gated_delta_state = create_linearattn_pool(
+                model_config=config.model_config,
+                num_slots=config.max_running_req + 1,  # +1 for dummy request
+                device=self.device,
+                **(
+                    {"num_layers": config.pp_info.num_local_layers, "layer_offset": config.pp_info.layer_start}
+                    if config.pp_info is not None
+                    else {}
+                ),
+            )
 
         # ======================= Page table initialization ========================
         # NOTE: 1. aligned to 128 bytes; 2. store raw locations instead of pages
@@ -221,7 +235,10 @@ class Engine:
                 for k, v in self.model.state_dict().items()
             }
         else:
-            return {k: v.to(self.dtype) for k, v in load_weight(config.model_path, self.device)}
+            return {
+                k: (v.to(self.dtype) if v.dtype.is_floating_point else v)
+                for k, v in load_weight(config.model_path, self.device)
+            }
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
         if config.pp_info is not None:

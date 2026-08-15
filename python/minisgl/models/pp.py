@@ -41,7 +41,7 @@ def merge_pp_state_dict(
     for key, tensor in local_weights.items():
         assert key in result, f"PP local key not in model state_dict: {key}"
         assert result[key].shape == tensor.shape, f"PP shape mismatch for {key}: {result[key].shape} vs {tensor.shape}"
-        result[key] = tensor.to(dtype)
+        result[key] = tensor.to(dtype) if tensor.dtype.is_floating_point else tensor
     return result
 
 from minisgl.models.base import BaseLLMModel
