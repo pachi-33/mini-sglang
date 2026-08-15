@@ -14,6 +14,8 @@ __pycache__/
 # profiling data
 *.nsys-rep
 *.ncu-rep
+*.sqlite
+profiling/**/reports/
 
 # binaries
 build/

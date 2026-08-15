@@ -45,6 +45,7 @@ dev = [
     "black>=22.0",
     "flake8>=4.0",
     "mypy>=0.950",
+    "ninja",
     "pre-commit>=3.0.0",
     "ruff>=0.11.0",
     "matplotlib>=3.10.5",
@@ -108,6 +109,12 @@ testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
+markers = [
+    "gpu: requires at least one CUDA GPU",
+    "multi_gpu: requires the configured CUDA devices",
+    "model_27b: loads the external 27B checkpoint and is opt-in",
+    "known_issue: executable specification for a known correctness gap",
+]
 addopts = [
     "--strict-markers",
     "--strict-config",

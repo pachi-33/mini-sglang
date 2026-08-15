@@ -7,8 +7,8 @@ PROFILE_DIR="${SCRIPT_DIR}/reports"
 
 NSYS_BIN="${NSYS_BIN:-nsys}"
 PYTHON_BIN="${PYTHON_BIN:-/home/yaozhenyang/downloads/yes/envs/minisglang/bin/python}"
+MODEL_PATH="${MINISGL_QWEN35_INT4_PATH:-/home/yaozhenyang/huggingface/Qwen3.6-27B-int4-AutoRound_fp16}"
 REPORT_BASENAME="${REPORT_BASENAME:-qwen35_pp_python_cuda_stack}"
-PROMPT="${PROMPT:-Hello}"
 PP_OUTPUT_JSON="${PP_OUTPUT_JSON:-${PROFILE_DIR}/${REPORT_BASENAME}_output.json}"
 CUDA_BACKTRACE="${CUDA_BACKTRACE:-kernel:0}"
 PYTHON_SAMPLING_FREQUENCY="${PYTHON_SAMPLING_FREQUENCY:-1000}"
@@ -41,12 +41,14 @@ echo "CUDA trigger:   ${CUDA_BACKTRACE}"
   --wait=all \
   --force-overwrite=true \
   --output="${PROFILE_DIR}/${REPORT_BASENAME}" \
-  "${PYTHON_BIN}" test_qwen35_pp.py \
-    --mode pp \
-    --prompt "${PROMPT}" \
-    --out "${PP_OUTPUT_JSON}"
+  "${PYTHON_BIN}" benchmark/single_request/qwen35_int4_pp.py \
+    --model "${MODEL_PATH}" \
+    --prompt-text "Hello" \
+    --prompt-tokens 0 \
+    --output-tokens 8 \
+    --json-out "${PP_OUTPUT_JSON}"
 
-# Python frame metadata lives in NVTX_EVENTS.jsonText.  Nsight 2024.6 omits
+# Python frame metadata lives in NVTX_EVENTS.jsonText. Nsight 2024.6 omits
 # that payload from SQLite unless --include-json=true is specified explicitly.
 "${NSYS_BIN}" export \
   --type=sqlite \

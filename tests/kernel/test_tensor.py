@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import torch
 from minisgl.kernel import test_tensor as _test_tensor
 from minisgl.utils import call_if_main
-import torch
 
 
-@call_if_main()
-def main():
+@call_if_main(__name__)
+def main() -> None:
     x = torch.empty((12, 2048), dtype=torch.int32, device="cpu")[:, :1024]
     y = torch.empty((12, 1024), dtype=torch.int64, device="cuda:1")
     _test_tensor(x, y)
