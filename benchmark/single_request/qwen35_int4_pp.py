@@ -183,6 +183,7 @@ def main() -> int:
             "path": str(Path(args.model).resolve()),
             "dtype": "float16",
             "quantization": "AutoRound INT4",
+            "quantized_linear_backend": "Triton fused W4A16",
         },
         "pipeline_parallel": {
             "stages": [
@@ -233,7 +234,7 @@ def main() -> int:
     timing = metrics["timing"]
     print(json.dumps(metrics, indent=2))
     print(
-        "single-request baseline: "
+        "single-request benchmark: "
         f"TTFT={timing['ttft_s']:.3f}s, "
         f"decode={timing['decode_tokens_per_s']:.3f} tok/s, "
         f"steady={timing['steady_decode_tokens_per_s']:.3f} tok/s"

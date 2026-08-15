@@ -1,9 +1,22 @@
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 import torch
 
 from minisgl.layers.linear import AutoRoundLinear
+
+
+def test_importing_autoround_layer_does_not_initialize_cuda() -> None:
+    script = """
+import torch
+assert not torch.cuda.is_initialized()
+import minisgl.layers.linear
+assert not torch.cuda.is_initialized()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
 
 
 def _pack_qweight(values: torch.Tensor) -> torch.Tensor:
@@ -100,11 +113,6 @@ def test_autoround_forward_matches_dense_matmul() -> None:
     assert actual.dtype == torch.float16
 
 
-@pytest.mark.known_issue
-@pytest.mark.xfail(
-    reason="AutoRoundLinear does not yet fail fast on unsupported group/layout dimensions",
-    strict=False,
-)
 @pytest.mark.parametrize("in_features,out_features", [(129, 8), (128, 10)])
 def test_autoround_rejects_unsupported_dimensions(in_features: int, out_features: int) -> None:
     with pytest.raises(ValueError, match="divisible"):

@@ -1,7 +1,7 @@
 # Test layout
 
-- `quantization/`: checkpoint packing and dequantization contracts, independent
-  of a particular model implementation.
+- `quantization/`: checkpoint packing/dequantization contracts and fused CUDA
+  quantized-kernel tests, independent of a particular model implementation.
 - `models/qwen3_5/`: small CPU tests for Qwen3.5/3.6 hybrid-model math and
   configuration mapping.
 - `kvcache/`: state-pool ownership and lifecycle primitives.

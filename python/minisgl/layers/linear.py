@@ -43,13 +43,18 @@ class AutoRoundLinear(BaseOP):
       qweight  int32 [in//8, out]          -- 8 consecutive input rows per int32
       qzeros   int32 [in//128, out//8]     -- 8 output zero-points per int32
       scales   fp16  [in//128, out]
-    Dequant (fp32, per-forward): w[i,o] = scales[i//128,o] * (q(i,o) - (zeros(o)+1)).
-    forward: out = x.float() @ W_fp32, cast back to x.dtype.  The fp32 dequant
-    keeps maximal precision vs fp16; memory stays bounded since we only hold one
-    layer's packed weights and dequantize on demand (never caching all layers).
+    Dequant reference: w[i,o] = scales[i//128,o] * (q(i,o) - (zeros(o)+1)).
+    CUDA forward uses a fused W4A16 Triton kernel and never materializes W.
+    ``dequant`` remains the independent fp32 reference path for CPU and tests.
     """
 
     def __init__(self, in_features: int, out_features: int) -> None:
+        if in_features % _QGROUP != 0:
+            raise ValueError(
+                f"in_features must be divisible by {_QGROUP}, got {in_features}"
+            )
+        if out_features % 8 != 0:
+            raise ValueError(f"out_features must be divisible by 8, got {out_features}")
         self.in_features = in_features
         self.out_features = out_features
         self.qweight = torch.empty(
@@ -82,6 +87,17 @@ class AutoRoundLinear(BaseOP):
         return w
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda:
+            # Triton JIT decoration initializes CUDA in the installed Triton
+            # version. Import only inside engine workers, after PP processes
+            # have been created.
+            from minisgl.kernel.triton.quantized_matmul import (
+                autoround_w4a16_matmul,
+            )
+
+            return autoround_w4a16_matmul(
+                x, self.qweight, self.qzeros, self.scales, group_size=_QGROUP
+            )
         w = self.dequant()
         return (x.float() @ w).to(x.dtype)
 
