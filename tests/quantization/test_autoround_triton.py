@@ -3,6 +3,11 @@ from __future__ import annotations
 import pytest
 import torch
 
+from minisgl.kernel.triton.quantized_matmul import (
+    _DecodeConfig,
+    _autoround_w4a16_decode,
+    _select_decode_config,
+)
 from minisgl.layers.linear import AutoRoundLinear
 
 
@@ -83,3 +88,57 @@ def test_autoround_decode_does_not_allocate_dense_weight() -> None:
     dense_fp32_bytes = in_features * out_features * 4
     assert output.shape == (1, out_features)
     assert peak_delta < dense_fp32_bytes // 16
+
+
+def test_autoround_split_k_matches_no_split() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+
+    device = torch.device("cuda")
+    layer = _make_cuda_layer(512, 256, device)
+    x = torch.randn((1, 512), dtype=torch.float16, device=device)
+    no_split = torch.empty((1, 256), dtype=torch.float16, device=device)
+    split = torch.empty_like(no_split)
+
+    _autoround_w4a16_decode(
+        x,
+        layer.qweight,
+        layer.qzeros,
+        layer.scales,
+        no_split,
+        128,
+        _DecodeConfig(block_n=64, num_warps=2, split_k=1),
+    )
+    _autoround_w4a16_decode(
+        x,
+        layer.qweight,
+        layer.qzeros,
+        layer.scales,
+        split,
+        128,
+        _DecodeConfig(block_n=32, num_warps=1, split_k=4),
+    )
+
+    torch.testing.assert_close(split, no_split, rtol=2e-3, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("k", "n"),
+    [
+        (5120, 10240),
+        (5120, 6144),
+        (6144, 5120),
+        (5120, 17408),
+        (17408, 5120),
+        (5120, 12288),
+        (5120, 1024),
+    ],
+)
+def test_target_decode_shapes_have_device_specific_configs(k: int, n: int) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+
+    capability = torch.cuda.get_device_capability()
+    if capability not in {(7, 0), (8, 9)}:
+        pytest.skip(f"no fixed Qwen3.5/3.6 config for SM{capability[0]}{capability[1]}")
+    assert _select_decode_config(capability, k, n).split_k > 1

@@ -88,9 +88,9 @@ class AutoRoundLinear(BaseOP):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.is_cuda:
-            # Triton JIT decoration initializes CUDA in the installed Triton
-            # version. Import only inside engine workers, after PP processes
-            # have been created.
+            # Importing minisgl.kernel executes its package initializer, which
+            # queries the current CUDA device. Delay that side effect until PP
+            # workers have spawned and selected their assigned devices.
             from minisgl.kernel.triton.quantized_matmul import (
                 autoround_w4a16_matmul,
             )
