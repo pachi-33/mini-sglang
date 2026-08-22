@@ -85,7 +85,9 @@ class SchedulerIOMixin:
         pending_msgs: List[BaseBackendMsg] = []
         if blocking:
             self.run_when_idle()
-            pending_msgs.append(self._recv_from_tokenizer.get())
+                # 最多等待 10 s （避免触发stage的广播接收超时）
+            if self._recv_from_tokenizer.poll(timeout=10 * 1000):
+                pending_msgs.append(self._recv_from_tokenizer.get())
         while not self._recv_from_tokenizer.empty():
             pending_msgs.append(self._recv_from_tokenizer.get())
         return pending_msgs
